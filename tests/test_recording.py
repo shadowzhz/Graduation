@@ -10,7 +10,9 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -405,3 +407,111 @@ def _count_fsyncs_while_recording(sync_interval, frames=200):
 def test_journal_fsync_is_rate_limited_but_every_frame_is_flushed():
     assert _count_fsyncs_while_recording(sync_interval=60.0) <= 1
     assert _count_fsyncs_while_recording(sync_interval=0.0) == 200
+
+
+def test_async_writer_records_flushes_and_closes_cleanly():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "async_runtime.json"
+        with RuntimeRecorder(path, meta={"async": True}, sync_interval=60.0, async_write=True) as recorder:
+            for index in range(25):
+                recorder.record_frame(float(index), 200.0, CurlingState(x=10.0 + index, y=200.0))
+            assert recorder.frame_count == 25
+            doc_mid = recorder.to_dict()
+            assert len(doc_mid["frames"]) == 25
+            recorder.flush()
+            assert len(json.loads(path.read_text(encoding="utf-8"))["frames"]) == 25
+            recorder.record_frame(25.0, 200.0, CurlingState(x=35.0, y=200.0))
+        final_doc = json.loads(path.read_text(encoding="utf-8"))
+        assert len(final_doc["frames"]) == 26
+        assert final_doc["frames"][-1]["curling_state"]["x"] == 35.0
+        assert not path.with_name(path.name + ".journal").exists()
+
+
+def test_async_writer_failed_close_can_be_retried():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "async_blocked.json"
+        path.mkdir()
+        recorder = RuntimeRecorder(path, async_write=True)
+        try:
+            recorder.record_frame(1.0, 60.0, _curling_state())
+            try:
+                recorder.close()
+            except OSError:
+                pass
+            else:
+                raise AssertionError("export over a directory must fail")
+            assert not recorder.closed
+            assert recorder.to_dict()["frames"][0]["curling_state"]["x"] == 100.0
+        finally:
+            path.rmdir()
+            recorder.close()
+        document = json.loads(path.read_text(encoding="utf-8"))
+        assert document["frames"][0]["curling_state"]["x"] == 100.0
+
+
+def test_async_writer_drops_frames_when_the_queue_is_full():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "slow_disk.json"
+        with RuntimeRecorder(path, async_write=True) as recorder:
+            entered, resume = threading.Event(), threading.Event()
+            write_entry = recorder._write_journal_entry
+
+            def slow_write(*entry):
+                entered.set()
+                assert resume.wait(2.0)
+                write_entry(*entry)
+
+            with patch.object(recorder, "_write_journal_entry", side_effect=slow_write):
+                recorder.record_frame(0.0, 200.0)
+                try:
+                    assert entered.wait(1.0)
+                    for index in range(1, 401):
+                        recorder.record_frame(float(index), 200.0)
+                    assert recorder.frame_count == 257
+                    assert recorder.dropped_frame_count == 144
+                finally:
+                    resume.set()
+                recorder.flush()
+            recorder.record_frame(401.0, 200.0)
+
+        frames = json.loads(path.read_text(encoding="utf-8"))["frames"]
+        assert [frame["index"] for frame in frames] == list(range(258))
+        assert frames[-2]["timestamp"] == 256.0
+        assert frames[-1]["timestamp"] == 401.0
+
+
+def test_async_serialization_error_reaches_close_and_leaves_a_recoverable_journal():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "serialization_error.json"
+        recorder = RuntimeRecorder(path, async_write=True)
+        resume = threading.Event()
+        write_entry = recorder._write_journal_entry
+        errors = []
+
+        def delayed_write(*entry):
+            assert resume.wait(2.0)
+            write_entry(*entry)
+
+        def close():
+            try:
+                recorder.close()
+            except Exception as exc:
+                errors.append(exc)
+
+        with patch.object(recorder, "_write_journal_entry", side_effect=delayed_write):
+            try:
+                recorder.record_frame(1.0, 60.0)
+                recorder.record_frame(2.0, 60.0, plc_state={"invalid": object()})
+                recorder.record_frame(3.0, 60.0)
+            finally:
+                resume.set()
+            closer = threading.Thread(target=close, daemon=True)
+            closer.start()
+            closer.join(2.0)
+        assert not closer.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+        assert isinstance(errors[0].__cause__, TypeError)
+        assert recorder.closed
+        RuntimeRecorder.recover(path)
+        frames = json.loads(path.read_text(encoding="utf-8"))["frames"]
+        assert [frame["timestamp"] for frame in frames] == [1.0]

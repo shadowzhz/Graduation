@@ -3,6 +3,7 @@
 import threading
 import time
 from types import ModuleType, SimpleNamespace
+from unittest import TestCase
 from unittest.mock import patch
 
 import numpy as np
@@ -112,6 +113,59 @@ def test_runtime_read_failure_stops_capture_and_reports_error():
         next_read.set()
         manager.stop()
         backend_patch.stop()
+
+
+def test_stop_timeout_keeps_ownership_until_capture_thread_exits():
+    blocked = threading.Event()
+    resume = threading.Event()
+    opened, released = [], []
+
+    class Backend:
+        info = SimpleNamespace(device="/dev/video0")
+        last_read_ms = last_convert_ms = 0.0
+        last_pts_ns = None
+
+        def __init__(self, config):
+            self.first_read = True
+
+        def open(self, device):
+            opened.append(self)
+
+        def read(self):
+            if self.first_read:
+                self.first_read = False
+                return True, object()
+            blocked.set()
+            resume.wait()
+            return False, None
+
+        def release(self):
+            released.append(self)
+
+    manager = CameraManager(CameraConfig(device="/dev/video0"))
+    with patch.object(camera_manager, "GStreamerBackend", Backend):
+        try:
+            manager.start()
+            assert blocked.wait(1.0)
+            old_thread = manager._thread
+            with patch.object(old_thread, "join", return_value=None):
+                with TestCase().assertRaisesRegex(RuntimeError, "采集线程未停止"):
+                    manager.stop()
+                assert manager._thread is old_thread and old_thread.is_alive()
+                assert not manager.is_running()
+                with TestCase().assertRaisesRegex(RuntimeError, "采集线程未停止"):
+                    manager.start()
+                assert opened == [manager._backend]
+                assert released == []
+            resume.set()
+            old_thread.join(1.0)
+            assert not old_thread.is_alive()
+            manager.start()
+            assert len(opened) == 2 and released == opened[:1]
+        finally:
+            resume.set()
+            manager.stop()
+    assert released == opened
 
 
 def test_gst_selects_software_decode_without_jetson_plugins():
@@ -228,12 +282,47 @@ def test_gst_sample_caps_diagnostics_and_pixel_ownership():
 
     assert ok and buffer.unmapped
     assert (backend.info.width, backend.info.height, backend.info.negotiated_fps) == (2, 1, 30.0)
+    assert backend.info.output_format == "BGRx"
     assert backend.info.requested_fps == 200.0
     assert backend.last_pts_ns == 123456789
+    assert backend.last_convert_ms == 0.0
     assert backend.last_read_ms >= backend.last_convert_ms >= 0.0
-    np.testing.assert_array_equal(image, np.array([[[3, 7, 11], [13, 17, 19]]], dtype=np.uint8))
+    np.testing.assert_array_equal(image, np.array([[[3, 7, 11, 0], [13, 17, 19, 0]]], dtype=np.uint8))
     raw[:] = bytes(len(raw))
     assert image[0, 0, 0] == 3  # frame owns pixels beyond GstBuffer unmap
+
+
+def test_bgrx_frame_matches_bgr_for_detector_and_preview():
+    import cv2
+    from air_hockey.app.renderer import render_preview
+    from air_hockey.app.vision_runtime import VisionResult
+    from air_hockey.camera.types import Frame
+    from air_hockey.vision import CameraGeometry, StoneDetector
+    from air_hockey.vision.types import ROI
+
+    bgr = np.zeros((240, 320, 3), dtype=np.uint8)
+    cv2.circle(bgr, (160, 120), 28, (20, 20, 220), -1)
+    bgrx = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
+    bgrx[:, :, 3] = 255  # non-zero padding byte like hardware BGRx
+
+    det = StoneDetector(roi=(0, 0, 320, 240), lower=(170, 100, 80), upper=(10, 255, 255),
+                        min_area=500.0, min_radius=20.0)
+    res_bgr = det.detect_candidates(Frame(image=bgr, timestamp=1.0, sequence=1), dynamic_roi=ROI(100, 60, 120, 120))
+    res_bgrx = det.detect_candidates(Frame(image=bgrx, timestamp=1.0, sequence=1), dynamic_roi=ROI(100, 60, 120, 120))
+    assert len(res_bgr) == 1 and len(res_bgrx) == 1
+    assert abs(res_bgr[0].x - res_bgrx[0].x) < 1e-6
+    assert abs(res_bgr[0].y - res_bgrx[0].y) < 1e-6
+
+    geom = CameraGeometry.from_calibration_file(
+        "calibration/camera_calibration.npz",
+        table_roi=(0, 0, 320, 240),
+        rink_bounds=(0, 500, 0, 1000),
+        enabled=False,
+    )
+    out_bgr = render_preview(VisionResult(frame=Frame(image=bgr, timestamp=1.0, sequence=1)), (0, 0, 320, 240), geom, 160)
+    out_bgrx = render_preview(VisionResult(frame=Frame(image=bgrx, timestamp=1.0, sequence=1)), (0, 0, 320, 240), geom, 160)
+    assert out_bgrx.shape == out_bgr.shape and out_bgrx.shape[2] == 3
+    np.testing.assert_array_equal(out_bgrx, out_bgr)
 
 
 def test_gst_rejects_invalid_negotiated_framerate():

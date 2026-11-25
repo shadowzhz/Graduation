@@ -44,6 +44,7 @@ class MemoryS7:
         self.fail_bit = None
         self.fail_payload = False
         self.fail_sequence = False
+        self.auto_ack = True
         self.echo = True
 
     def Cli_WriteArea(self, pointer, area, db, start, amount, wordlen, buffer):
@@ -94,7 +95,8 @@ class MemoryS7:
                 raise RuntimeError("sequence write failed")
             self.db[db][start:start + len(data)] = data
             # 模拟 PLC 把已处理的序号记到上次序号（诊断用"落后几条"）
-            self.db[1][protocol.COMM_SEQ_ACK_OFFSET:protocol.COMM_SEQ_ACK_OFFSET + 4] = data
+            if self.auto_ack:
+                self.db[1][protocol.COMM_SEQ_ACK_OFFSET:protocol.COMM_SEQ_ACK_OFFSET + 4] = data
             assert self.pending_payload is not None
             self.moves.append(self.pending_payload)
             self.pending_payload = None
@@ -961,6 +963,41 @@ def test_diagnostics_runs_without_client_local():
         assert link.set_target(300, 180)
         assert until(lambda: len(client.transport.moves) >= 1)
         assert "步距中位" in link.diagnostics()
+    finally:
+        assert link.stop(timeout=2.0)
+
+
+@memory_binding()
+def test_diagnostics_waits_for_an_ack_from_the_current_connection():
+    client = MemoryPLC()
+    client.sequence = 1000
+    client.transport.auto_ack = False
+
+    def set_ack(sequence):
+        struct.pack_into(">i", client.transport.db[1], protocol.COMM_SEQ_ACK_OFFSET, sequence)
+        assert until(lambda: link.feedback.seq_ack == sequence)
+
+    struct.pack_into(">i", client.transport.db[1], protocol.COMM_SEQ_ACK_OFFSET, 1975)
+    link = PLCLink("memory", period=0.01, client_factory=lambda *args: client)
+    link.start()
+    try:
+        assert until(lambda: link.feedback.seq_ack == 1975)
+        assert "已发 0 条 / 等待首次确认" in link.diagnostics()
+        assert link.enable_axes() and until(lambda: link.armed)
+        assert link.set_target(300, 180)
+        assert until(lambda: "已发 1 条" in link.diagnostics())
+        assert "已发 1 条 / 等待首次确认" in link.diagnostics()
+        link.clear_target()
+
+        set_ack(1001)
+        assert "已发 1 条 / PLC 落后 0" in link.diagnostics()
+        assert link.set_target(350, 220)
+        assert until(lambda: "已发 2 条 / PLC 落后 1" in link.diagnostics())
+
+        assert link.stop(disable_axes=False, timeout=2.0)
+        link.start()
+        assert until(lambda: link.feedback.seq_ack == 1001)
+        assert "已发 0 条 / 等待首次确认" in link.diagnostics()
     finally:
         assert link.stop(timeout=2.0)
 

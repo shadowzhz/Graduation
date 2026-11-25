@@ -318,6 +318,27 @@ def test_new_far_identity_takes_over_after_two_consistent_hits():
     assert [result.track_confirmed for result in results] == [True] * 4
 
 
+def test_empty_frame_breaks_consecutive_far_hits_and_preserves_ai_target():
+    timestamps = (1.0, 1.02, 1.04, 1.06)
+    detections = [
+        None if x is None else Detection(center_x=x, center_y=300.0, radius=25.0,
+                                         area=1960.0, timestamp=timestamp)
+        for x, timestamp in zip((500.0, 900.0, None, 901.0), timestamps)
+    ]
+    runtime = VisionRuntime(table_calibration_file=None, disable_undistort=True,
+                            detector=MockDetector(detections))
+    image = np.zeros((720, 1280, 3), dtype=np.uint8)
+    identities, targets = [], []
+    for timestamp in timestamps:
+        result = runtime.process_frame(Frame(image, timestamp=timestamp))
+        identities.append(result.track.track_id)
+        targets.append(_target(result))
+
+    assert identities == [1, 1, 1, 1]
+    assert targets[0] is not None
+    assert targets[3] == targets[0]
+
+
 def test_vision_runtime_threat_outside_attack_zone_predicts_once():
     _assert_vision_runtime_threat_predicts_once(500.0)
 

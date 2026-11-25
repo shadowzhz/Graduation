@@ -57,6 +57,7 @@ class StoneTracker:
     def update(self, detection, timestamp=None):
         """用新的检测结果校正轨迹。detection 为 None 时 timestamp 是本帧时间。"""
         if detection is None:                           # 如果当前帧没检测到目标
+            self._candidate = None
             return self._handle_missing_detection(timestamp)  # 漏检计数
         if self._track is None:                         # 如果没有轨迹
             self._candidate = None

@@ -7,7 +7,7 @@ import cv2
 
 from ..game_state import CurlingState
 
-from .preprocess import crop_roi, external_contours, morphology, threshold
+from .preprocess import _core_rs, crop_roi, external_contours, morphology, threshold, threshold_hsv_strided
 from .types import Detection, ROI
 
 # 全幅搜索降采样：像素数超过这个值才启用（小 ROI 不受影响）
@@ -90,10 +90,14 @@ class StoneDetector:
         scale = 1.0
         if cropped.shape[0] * cropped.shape[1] > SEARCH_DOWNSCALE_AREA:
             scale = SEARCH_DOWNSCALE_SCALE
-            cropped = cv2.resize(cropped, None, fx=scale, fy=scale,
-                                 interpolation=SEARCH_DOWNSCALE_INTERP)
-
-        mask = threshold(cropped, self.lower, self.upper, self.color_space)             # 颜色筛选
+            if self.color_space == "hsv" and _core_rs is not None and getattr(_core_rs, "AVAILABLE", False):
+                mask = threshold_hsv_strided(cropped, self.lower, self.upper, step=2)
+            else:
+                cropped = cv2.resize(cropped, None, fx=scale, fy=scale,
+                                     interpolation=SEARCH_DOWNSCALE_INTERP)
+                mask = threshold(cropped, self.lower, self.upper, self.color_space)
+        else:
+            mask = threshold(cropped, self.lower, self.upper, self.color_space)             # 颜色筛选
         kernel = self.morphology_kernel if scale >= 1.0 else max(3, int(round(self.morphology_kernel * scale)))
         mask = morphology(mask, kernel, self.morphology_iterations)                     # 形态学处理
 

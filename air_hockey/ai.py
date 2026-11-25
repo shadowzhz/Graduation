@@ -219,7 +219,6 @@ class AirHockeyAI:
                 self._striking = False
                 hold_y = (state.ai_y if state.stone.vy < -core.STONE_STOP_SPEED
                           else min(state.ai_y, state.stone.y - contact))
-                hold_y = min(hold_y, max(state.ai_y, state.stone.y - core.STONE_RADIUS))
                 return AIDecision(
                     aim_x,
                     clamp(hold_y, safe_top, safe_bottom),

@@ -22,6 +22,8 @@ def render_preview(result: VisionResult, table_roi: Sequence[int], camera_geomet
     source_height, source_width = image.shape[:2]
     height = max(1, round(source_height * width / source_width))
     output = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+    if output.ndim == 3 and output.shape[2] == 4:
+        output = cv2.cvtColor(output, cv2.COLOR_BGRA2BGR)
     scale_x, scale_y = width / source_width, height / source_height
     scale = min(scale_x, scale_y)
     canvas_h, canvas_w = output.shape[:2]

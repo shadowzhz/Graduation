@@ -55,16 +55,17 @@ class CameraManager:
             thread, backend = self._thread, self._backend
             self._running = False
         try:
-            if thread is not None and thread is not threading.current_thread():
-                thread.join(2.0)
+            if thread is not None:
+                if thread is not threading.current_thread():
+                    thread.join(2.0)
                 if thread.is_alive():
                     raise RuntimeError("摄像头采集线程未停止，不能重新打开设备")
-            if thread is None and backend is not None:
+            elif backend is not None:
                 backend.release()
-        finally:
             with self._lock:
                 self._thread = None
                 self._backend = None
+        finally:
             self.frame_buffer.clear()
 
     def start(self, timeout: float = 2.0) -> None:

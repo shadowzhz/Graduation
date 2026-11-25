@@ -52,7 +52,11 @@ def main():
             if frame is None or frame.sequence == last_sequence:
                 continue
             last_sequence = frame.sequence
-            frame_img = frame.image.copy()
+            frame_img = (
+                cv2.cvtColor(frame.image, cv2.COLOR_BGRA2BGR)
+                if frame.image.ndim == 3 and frame.image.shape[2] == 4
+                else frame.image.copy()
+            )
 
             now = time.monotonic()
             corners = None

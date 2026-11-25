@@ -41,7 +41,7 @@ class PLCLink:
         self.period = max(0.005, float(period))
         if not math.isfinite(self.period):
             raise ValueError("PLC period must be finite")
-        self._sequence_sent = 0
+        self._reset_sequence_diagnostics()
         self._requires_snap7 = client_factory is None
         self._client = (PLCInterface(ip, rack, slot, zone=self.zone, limits=self.limits)
                         if client_factory is None else client_factory(ip, rack, slot))
@@ -83,6 +83,7 @@ class PLCLink:
                 return
             self._disarm_locked()
             self._feedback = PLCFeedback()
+            self._reset_sequence_diagnostics()
             while not self._commands.empty():
                 try:
                     self._commands.get_nowait()
@@ -122,6 +123,11 @@ class PLCLink:
     def connected(self):
         return self._client.connected
 
+    def _reset_sequence_diagnostics(self):
+        self._sequence_sent = 0
+        self._last_sequence_sent = None
+        self._ack_before_first_send = None
+
     def diagnostics(self):
         """返回并重置通信频率、跳过次数和相邻目标步距，不代表电机执行确认。"""
         with self._lock:
@@ -136,8 +142,9 @@ class PLCLink:
             self._stats_dists = []
             # 序号模式的诊断：PLC 已处理到哪
             seq_ack = self._feedback.seq_ack
-            seq_now = self._client.sequence
+            seq_now = self._last_sequence_sent
             seq_sent = self._sequence_sent
+            old_ack = self._ack_before_first_send
 
         dists.sort()
         median = dists[len(dists) // 2] if dists else 0.0
@@ -158,12 +165,11 @@ class PLCLink:
             if pct_x > 30.0 or pct_y > 30.0:
                 text += "  ← 频繁要求够不到的位置，机械臂长期顶在命令限位上"
         client.clamp_stats.reset()
-        # 序号握手：PLC 落后几条指令
-        if seq_ack is None or seq_now is None:
-            text += f" | 序号 已发 {seq_sent} 条（PLC 未回报 ack，检查 DB1.94）"
+        lag = (seq_now - seq_ack) & 0x7FFFFFFF if seq_ack is not None and seq_now is not None else None
+        # 反馈必须不同于首条发送前的留存值，且确认的是这次连接发出的序号。
+        if lag is None or seq_ack == old_ack or lag >= seq_sent:
+            text += f" | 序号 已发 {seq_sent} 条 / 等待首次确认"
         else:
-            # seq_now 是序号值（从时间戳起算），seq_sent 是发送条数，两者不能混着显示
-            lag = (seq_now - seq_ack) & 0x7FFFFFFF
             text += f" | 序号 已发 {seq_sent} 条 / PLC 落后 {lag}"
             if lag > 3:
                 text += "  ← PLC 跟不上，指令在积压"
@@ -418,6 +424,8 @@ class PLCLink:
         self._last_retry = now
         was_connected = self._ever_connected
         if self._client.connect(quiet=True):
+            with self._lock:
+                self._reset_sequence_diagnostics()
             self._ever_connected = True
             self._last_plc_heartbeat = None
             self._echo_change_at = now
@@ -577,8 +585,12 @@ class PLCLink:
             # 序号只在真正下发成功时推进（interface 内部），死区/执行中跳过不推进
             client.send_linear_move(*target)
             if client.connected and client.last_send_state == "sent":
-                self._sequence_sent += 1
                 sent_sequence = client.sequence
+                with self._lock:
+                    if self._sequence_sent == 0:
+                        self._ack_before_first_send = feedback.seq_ack
+                    self._sequence_sent += 1
+                    self._last_sequence_sent = sent_sequence
             send_done = time.perf_counter()
             try:
                 sent_x, sent_y = client.last_phys_x, client.last_phys_y

@@ -4,12 +4,14 @@ import importlib.util
 import math
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import cv2
 import numpy as np
 
 from air_hockey import core_config as core
+from air_hockey.ai import AirHockeyAI
 from air_hockey.app.rally import READY_POSITION, RallyController, RallyState
 from air_hockey.app.vision_runtime import VisionRuntime
 from air_hockey.camera.types import Frame
@@ -32,6 +34,30 @@ def _contact_game(stone):
     game = module.AirHockeyGame.__new__(module.AirHockeyGame)
     game.stone = stone
     return game
+
+
+def test_sim_round_reset_gives_the_next_shot_a_fresh_ai_decision():
+    for difficulty in ("普通", "困难"):
+        game = _contact_game(None)
+        game.running = game.mouse_button_down = False
+        game.canvas = SimpleNamespace(configure=lambda **kwargs: None)
+        game.plc = None
+        game.ai_home_y = core.AI_HOME_Y
+        game.difficulty = core.DIFFICULTIES[difficulty]
+        game.ai_controller = AirHockeyAI()
+        game._reset_round("first serve", "player")
+
+        game.awaiting_serve = False
+        game.stone = StoneMotion(x=core.RINK_CENTER_X, y=330.0, vy=-300.0)
+        assert game.ai_controller.choose_target(game._game_state()).target_y == game.ai_home_y
+
+        game._reset_round("next serve", "ai")
+        game.awaiting_serve = False
+        game.stone = StoneMotion(x=core.GOAL_RIGHT + 2 * core.STONE_RADIUS, y=330.0, vy=-300.0)
+        state = game._game_state()
+        fresh_target_y = AirHockeyAI().choose_target(state).target_y
+        assert fresh_target_y > game.ai_home_y
+        assert game.ai_controller.choose_target(state).target_y == fresh_target_y
 
 
 class _LiveTable:

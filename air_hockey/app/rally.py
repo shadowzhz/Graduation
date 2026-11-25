@@ -51,16 +51,8 @@ OCCLUSION_KEEP_RADIUS = 150.0      # 球槌离最后目标多近算"就是它挡
 MIDLINE_HYSTERESIS = 17.0          # 中线迟滞带（球台单位，约 16mm），进攻态需退至中线 +17 才解除
 OUTGOING_ENTER_VY = 45.0           # 进入放手回位的速度门槛（高于 28~30 慢球抖动带，低于 60+ 真实击出球）
 OUTGOING_EXIT_VY = 15.0            # 退出放手回位的速度门槛（高于静止阈值 8.0，覆盖 ±15 卡尔曼速度噪声）
-OUTGOING_VEL_THRESHOLD = OUTGOING_ENTER_VY
 STATE_DWELL_SECONDS = 0.03         # 最小状态驻留时间（30ms），防止单帧图像噪点引起状态来回抽搐
-# 放手迟滞：往外飞的球预测路线越过中线就放手；放手后要回落到中线以内这么多才重新进攻。
-# 打软的球预测随速度估计抖动，没有迟滞会在放手/进攻之间来回切。
-LET_GO_HYSTERESIS = 58.0
-# 只有"刚被我们打过"的球才放手：球槌与冰壶中心距离进过接触距离 + TOUCH_MARGIN 才算碰过
-# （PLC 位置约晚 20~30ms，留余量）。碰过之后 TOUCH_MEMORY 秒内往外飞才放手；
-# 没碰过的球（例如从机器端角落弹出来的）照样进攻。play2 里三次真实击打最近距离 14~34。
-TOUCH_MARGIN = 30.0
-TOUCH_MEMORY = 1.0
+
 
 class RallyController:
     def __init__(self, reachable_bounds: tuple | None = None):
@@ -69,14 +61,13 @@ class RallyController:
         """
         self.state = RallyState.WAITING
         self.reachable_bounds = reachable_bounds
-        # 遮挡保持与接触记忆（见 OCCLUSION_* / TOUCH_* 常量）
+        # 遮挡保持与回位迟滞
         self._track_id = None
         self._last_target = None
         self._last_seen_at = 0.0
         self._last_active_state = RallyState.WAITING
         self._state_changed_at = 0.0
         self._letting_go = False
-        self._touched_at = -math.inf
 
     def reset(self) -> None:
         """清掉跨球记忆：换轨迹、无效状态、撤权/回零/重连后不能复活旧目标。"""
@@ -87,14 +78,12 @@ class RallyController:
         self._last_active_state = RallyState.WAITING
         self._state_changed_at = 0.0
         self._letting_go = False
-        self._touched_at = -math.inf
 
     def _forget_puck(self) -> None:
-        """目标被判无效时作废保持与接触记忆，避免下一帧无球时把旧目标复活。"""
+        """目标被判无效时清掉遮挡保持与回位迟滞，避免下一帧恢复旧目标。"""
         self._last_target = None
         self._last_seen_at = 0.0
         self._letting_go = False
-        self._touched_at = -math.inf
 
     def can_retrieve(self, stone) -> bool:
         """命令范围内是否存在朝真人方向安全接触的位置；排除后场侧边死角。"""
@@ -117,7 +106,7 @@ class RallyController:
                mallet_position=READY_POSITION) -> RallyDecision:
         track = result.track
         if track is not None and track.track_id != self._track_id:
-            # 轨迹代号变了就是另一颗球：旧球的接触、放手和遮挡保持记忆全部作废。
+            # 轨迹代号变了就是另一颗球：清掉旧球的回位迟滞和遮挡保持。
             # AI 已在换身份时 reset，这里必须同步，否则新球会继承旧球的 READY/追击状态。
             self.reset()
             self._track_id = track.track_id
@@ -149,8 +138,7 @@ class RallyController:
             self._forget_puck()
             reason = "invalid/stale puck state; target cleared"
         elif result.track_confirmed and stone is not None:
-            # 速度方向判断引入死区：在真人半场只有明确朝对方门滑行（vy > OUTGOING_VEL_THRESHOLD）才算 outgoing；
-            # 速度在零点附近波动或横向滑动时维持防守准备，避免水平横跳。
+            # 进入和退出回位使用不同速度门槛，避免速度估计抖动时反复切换。
             outgoing_vy = OUTGOING_EXIT_VY if self._letting_go else OUTGOING_ENTER_VY
             if stone.speed <= core.STONE_STOP_SPEED:
                 direction = "still"
@@ -169,8 +157,6 @@ class RallyController:
                 machine_half = stone.y <= core.RINK_CENTER_Y
 
             puck_stopped = direction == "still"
-            if math.dist(position, (stone.x, stone.y)) <= core.STONE_RADIUS + core.MALLET_RADIUS + TOUCH_MARGIN:
-                self._touched_at = now
             # 冰壶明确朝对方飞（direction == "outgoing"）时直接回 READY，绝不在后面猛追再急刹折返；
             # 若打轻了没出半场，等它减速停下（不再是 outgoing）后再上去回收。
             leaving = direction == "outgoing"

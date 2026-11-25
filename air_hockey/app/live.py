@@ -172,6 +172,7 @@ class LiveSession:
                     source="runtime",
                     meta={"mode": "headless" if self.headless else "display", "control": "direct_play",
                           "plc_mode": "dry_run" if args.dry_run else "live" if args.plc else "no_plc"},
+                    async_write=True,
                 )
         except Exception as exc:
             try:
@@ -237,7 +238,7 @@ class LiveSession:
             self._shutdown(processing_thread)
 
         if self.failure is not None:
-            raise SystemExit(f"实时处理失败：{self.failure}")
+            raise SystemExit(f"实时处理失败：{self.failure}") from self.failure
 
     # ------------------------------------------------------------------
     # 处理线程
@@ -367,6 +368,8 @@ class LiveSession:
 
     def _print_stats(self, result, status_text):
         runtime, plc = self.runtime, self.plc
+        if self.recorder is not None and self.recorder.dropped_frame_count:
+            status_text += f" | 录制队列满导致累计缺帧 {self.recorder.dropped_frame_count}"
         print(f"[rally] {status_text}")
         capture = self.camera.get_stats()
         track_state = result.track.state.value if result.track else "none"
@@ -441,12 +444,22 @@ class LiveSession:
                     pass
             for message in plc.drain_messages():
                 print(f"[PLC] {message}")
-        self.camera.stop()
+        try:
+            self.camera.stop()
+        except RuntimeError as exc:
+            self.failure = self.failure or exc
         processing_thread.join()
         if self.recorder is not None:
-            recorded_path = self.recorder.close()
-            if recorded_path is not None:
-                print(f"运行数据已记录 {self.recorder.frame_count} 帧 -> {recorded_path}")
+            dropped = self.recorder.dropped_frame_count
+            try:
+                recorded_path = self.recorder.close()
+            except Exception as exc:
+                self.failure = self.failure or exc
+                print(f"[record] 关闭失败：{exc} | 录制队列满导致累计缺帧 {dropped}")
+            else:
+                if recorded_path is not None:
+                    print(f"运行数据已记录 {self.recorder.frame_count} 帧，"
+                          f"录制队列满导致累计缺帧 {dropped} -> {recorded_path}")
         if self.samples is not None:
             capture = self.camera.get_stats()
             print(f"[perf] 采集 {capture.frame_count} 帧 | 处理 {self.runtime.frame_index} 帧 | 跳过 {self.skipped_frames} 帧")

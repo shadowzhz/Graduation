@@ -329,6 +329,7 @@ class AirHockeyGame:
         self.ai_target_x = RINK_CENTER_X
         self.ai_target_y = self.ai_home_y
         self.ai_reaction_timer = 0.0
+        self.ai_controller.reset()
         self.ai_serve_phase = "positioning" if server == "ai" else "idle"
         self.ai_stalled_stone_phase = "idle"
         self.stone = StoneMotion(x=RINK_CENTER_X, y=RINK_CENTER_Y)

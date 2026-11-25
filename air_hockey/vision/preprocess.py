@@ -5,14 +5,19 @@ import numpy as np
 
 from .types import ROI
 
-# 检查传进来的图片是不是 OpenCV 标准 BGR 图片
+try:
+    from .. import _core_rs
+except ImportError:
+    _core_rs = None
+
+# 检查传进来的图片是不是 OpenCV 标准 BGR 或 BGRx 图片
 def validate_bgr(image):
     # 检查 image 是不是 numpy 数组
     if not isinstance(image, np.ndarray):
         raise TypeError("image must be a numpy ndarray")
-    # 检查图片数组类型
-    if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3:   # 是否是三维以及是不是三个颜色通道
-        raise ValueError("image must be a BGR uint8 HxWx3 ndarray")
+    # 检查图片数组类型（支持 3 通道 BGR 和 Jetson 硬件解码直出的 4 通道 BGRx）
+    if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] not in (3, 4):
+        raise ValueError("image must be a BGR/BGRx uint8 HxWx3 or HxWx4 ndarray")
     return image
 
 # 用 ROI 缩小搜索范围
@@ -30,8 +35,10 @@ def crop_roi(image, roi):
         bounded.y,
     )
 
-# 转换颜色空间，BGR -> HSV / LAB
+# 转换颜色空间，BGR/BGRx -> HSV / LAB
 def convert_color(image, color_space):
+    if image.ndim == 3 and image.shape[2] == 4:
+        image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
     if color_space == "hsv":
         return cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     if color_space in ("lab", "l*a*b*"):
@@ -41,17 +48,39 @@ def convert_color(image, color_space):
 # 把彩色图片变成黑白二值图，只留下符合颜色范围的区域，生成黑白掩模
 def threshold(image, lower, upper, color_space="hsv"):
     """按颜色上下限出二值图。"""
-    converted = convert_color(image, color_space)       # 转化颜色类型，例如 BGR -> HSV
     lower_array = np.asarray(tuple(lower), dtype=np.uint8)
     upper_array = np.asarray(tuple(upper), dtype=np.uint8)
     if lower_array.shape != (3,) or upper_array.shape != (3,):
         raise ValueError("lower and upper thresholds must contain three values")
+    if color_space == "hsv" and _core_rs is not None and getattr(_core_rs, "AVAILABLE", False) and isinstance(image, np.ndarray) and image.ndim == 3 and image.shape[2] in (3, 4):
+        return threshold_hsv_strided(image, lower_array, upper_array, step=1)
+    converted = convert_color(image, color_space)       # 转化颜色类型，例如 BGR -> HSV
     if color_space == "hsv" and lower_array[0] > upper_array[0]:
         low_hue = lower_array.copy()
         high_hue = upper_array.copy()
         low_hue[0], high_hue[0] = 0, 179
         return cv2.inRange(converted, lower_array, high_hue) | cv2.inRange(converted, low_hue, upper_array)
     return cv2.inRange(converted, lower_array, upper_array)
+
+
+def threshold_hsv_strided(image, lower, upper, step=1):
+    """使用 Rust 融合算子在原图/strided ROI 上直接生成 HSV 二值掩模（支持 BGR 与 BGRx）。"""
+    lower_array = np.asarray(tuple(lower), dtype=np.uint8)
+    upper_array = np.asarray(tuple(upper), dtype=np.uint8)
+    if lower_array.shape != (3,) or upper_array.shape != (3,):
+        raise ValueError("lower and upper thresholds must contain three values")
+    h, w = image.shape[:2]
+    out_h = max(1, (h + step - 1) // step) if step > 1 else h
+    out_w = max(1, (w + step - 1) // step) if step > 1 else w
+    mask = np.empty((out_h, out_w), dtype=np.uint8)
+    _core_rs.fused_hsv_threshold(
+        image,
+        mask,
+        (int(lower_array[0]), int(lower_array[1]), int(lower_array[2])),
+        (int(upper_array[0]), int(upper_array[1]), int(upper_array[2])),
+        int(step),
+    )
+    return mask
 
 # 形态学处理
 def morphology(mask, kernel_size=5, iterations=1):  # iterations 是处理力度，值越大处理越强，但是可能破坏冰壶真正的轮廓

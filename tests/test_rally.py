@@ -330,16 +330,17 @@ def test_rally_rejects_stopped_pucks_outside_contact_reach():
 
 
 def test_new_track_identity_resets_rally_memory():
-    """★ F11 回归：换轨迹代号后清空上一颗球的保持与接触记忆。"""
+    """换轨迹代号后，遮挡保持不能恢复上一颗球的目标。"""
     controller = RallyController()
-    old = observation(1.0, identity=1, x=400, y=400, vx=0, vy=0)
-    assert tick(controller, old, mallet=(400, 400)).state == RallyState.ATTACKING
-    assert controller._touched_at > 0
-    new = observation(1.1, identity=2, x=200, y=400, vx=0, vy=0)
-    decision = tick(controller, new, mallet=(400, 400))
-    assert controller._touched_at == -math.inf
-    assert decision.state == RallyState.ATTACKING
-    assert decision.target != READY_POSITION
+    old = observation(1.0, identity=1, x=400, y=400, vy=0)
+    previous_target = tick(controller, old).target
+    assert previous_target != READY_POSITION
+    occluded = observation(1.05, identity=1, x=400, y=400, vy=0, hard=False, confirmed=False)
+    assert tick(controller, occluded, mallet=previous_target).held_target
+    new = observation(1.1, identity=2, x=200, y=400, vy=0, confirmed=False)
+    decision = tick(controller, new, mallet=previous_target)
+    assert decision.target == READY_POSITION and not decision.held_target
+
 
 def test_invalid_state_does_not_let_hold_revive_the_old_target():
     """★ F11 回归：无效帧清目标后，下一帧无球不能从保持记忆恢复旧目标。"""
@@ -385,10 +386,8 @@ def test_plc_disarm_clears_cross_puck_rally_memory():
     session._plc_armed = True
     session._plc_arm_generation = 0
     session.rally._last_target = (350.0, 350.0)
-    session.rally._touched_at = 1.0
     assert not session._note_plc_arming(FakePLC(False, 1))
     assert session.rally._last_target is None
-    assert session.rally._touched_at == -math.inf
     assert session._note_plc_arming(FakePLC(True, 2))
 
 
@@ -408,17 +407,15 @@ def test_rearm_clears_rally_memory_accumulated_while_disarmed():
     held = tick(controller, observation(1.0, x=420, y=250, vy=0)).target
     assert held is not None and held != READY_POSITION
 
-    # 撤权后不停止视觉处理：保持目标与接触时间会被逐帧重新写回
+    # 撤权后视觉处理继续运行，会逐帧更新保持目标。
     assert not session._note_plc_arming(FakePLC(False, 1))
     for t in (1.1, 1.2, 1.3):
         tick(controller, observation(t, x=420, y=250, vy=0), mallet=held)
     assert controller._last_target is not None
-    assert controller._touched_at > 0
 
     # 重新授权：先清记忆，再从本帧观测重新建立目标
     assert session._note_plc_arming(FakePLC(True, 2))
     assert controller._last_target is None
-    assert controller._touched_at == -math.inf
     decision = tick(controller, observation(1.4, x=300, y=250, vy=0))
     assert decision.target is not None and decision.target != held
     assert not decision.held_target
@@ -437,10 +434,8 @@ def test_arm_generation_catches_disarm_blip_between_frames():
     session._plc_armed = True
     session._plc_arm_generation = 0
     controller._last_target = (350.0, 350.0)
-    controller._touched_at = 10.0
     assert session._note_plc_arming(FakePLC(True, 2))
     assert controller._last_target is None
-    assert controller._touched_at == -math.inf
 
 
 def test_occlusion_hold_is_published_after_track_deletion_and_expires():
@@ -536,7 +531,7 @@ def test_midline_hysteresis_and_velocity_deadband_prevent_chatter():
     dec_slow = tick(controller, observation(1.4, x=450, y=704.0, vy=10.0))
     assert dec_slow.state == RallyState.DEFENDING
 
-    # 5. 只有明确向玩家球门飞去（vy > OUTGOING_VEL_THRESHOLD）才触发回位 READY
+    # 5. 明确向玩家球门飞去时触发回位 READY。
     dec_out = tick(controller, observation(1.5, x=450, y=704.0, vy=100.0))
     assert dec_out.state in (RallyState.RECOVERING, RallyState.WAITING) and dec_out.target == READY_POSITION
 

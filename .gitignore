@@ -19,3 +19,10 @@ runs/
 build/
 dist/
 *.spec
+
+# Rust 本地构建产物
+rust/air_hockey_core_rs/target/
+air_hockey/native/lib_core_rs_*
+air_hockey/_core_rs*.so
+air_hockey/_core_rs*.pyd
+air_hockey/_core_rs*.dylib

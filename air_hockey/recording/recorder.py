@@ -12,12 +12,16 @@ import fcntl
 import json
 import math
 import os
+import queue
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 from ..game_state import CurlingState
 from .schema import RECORDING_FORMAT, RECORDING_VERSION, build_document, build_frame
+
+_MAX_PENDING_FRAMES = 256
 
 
 def _lock_journal(journal) -> None:
@@ -69,12 +73,13 @@ class RuntimeRecorder:
         source: str = "runtime",
         meta: Optional[dict[str, Any]] = None,
         sync_interval: float = 0.5,
+        async_write: bool = False,
     ) -> None:
         """sync_interval：两次 fsync 的最小间隔（秒），0 = 每帧 fsync。
 
-        每帧都 flush 到系统缓存，进程崩溃不丢帧；fsync 只防断电，
-        在 Jetson eMMC/SD 卡上单次可达数毫秒到数十毫秒，200fps 逐帧 fsync
-        会直接拖垮处理线程。限频后断电最多丢最后 sync_interval 秒。
+        写入的帧都会 flush 到系统缓存，进程异常退出后可恢复日志里的完整帧。
+        fsync 将数据同步到磁盘。在 Jetson eMMC/SD 卡上单次可达数毫秒到数十毫秒。
+        async_write=True 时由后台线程序列化与写盘。队列满时跳过当前帧，并累计缺帧数。
         """
         sync_interval = float(sync_interval)
         if not math.isfinite(sync_interval) or sync_interval < 0.0:
@@ -86,9 +91,13 @@ class RuntimeRecorder:
         self.meta = dict(meta or {})
         self._frames: list[dict] = []
         self._frame_count = 0
+        self._dropped_frame_count = 0
         self._closed = False
         self._error = None
         self._journal = None
+        self._queue: Optional[queue.Queue] = None
+        self._writer_stop = None
+        self._writer_thread: Optional[threading.Thread] = None
         if self.path is not None:
             if self.path.is_file():
                 raise FileExistsError(f"recording file already exists: {self.path}")
@@ -106,10 +115,22 @@ class RuntimeRecorder:
             except Exception:
                 self._journal.close()
                 raise
+            if async_write:
+                self._queue = queue.Queue(maxsize=_MAX_PENDING_FRAMES)
+                self._writer_stop = object()
+                self._writer_thread = threading.Thread(
+                    target=self._writer_loop, name="recorder-writer", daemon=True
+                )
+                self._writer_thread.start()
 
     @property
     def frame_count(self) -> int:
         return self._frame_count
+
+    @property
+    def dropped_frame_count(self) -> int:
+        """异步写入队列满时累计跳过的帧数。"""
+        return self._dropped_frame_count
 
     @property
     def closed(self) -> bool:
@@ -127,6 +148,60 @@ class RuntimeRecorder:
             plc_state=plc_state,
         )
 
+    def _write_journal_entry(
+        self,
+        frame_index: int,
+        timestamp: float,
+        fps: float,
+        curling_state: Optional[CurlingState],
+        prediction,
+        ai_decision,
+        plc_request,
+        plc_state,
+    ) -> None:
+        frame = build_frame(
+            frame_index,
+            timestamp,
+            fps,
+            curling_state,
+            prediction,
+            ai_decision,
+            plc_request,
+            plc_state,
+        )
+        line = json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n"
+        self._journal.write(line)
+        self._journal.flush()
+        now = time.monotonic()
+        if now - self._last_sync >= self.sync_interval:
+            os.fsync(self._journal.fileno())
+            self._last_sync = now
+
+    def _writer_loop(self) -> None:
+        assert self._queue is not None
+        while True:
+            item = self._queue.get()
+            try:
+                if item is self._writer_stop:
+                    return
+                if self._error is None:
+                    self._write_journal_entry(*item)
+            except Exception as exc:
+                # 出错后继续取走队列里的帧，让前台的 join 能结束。
+                self._error = exc
+            finally:
+                self._queue.task_done()
+
+    def _raise_write_error(self) -> None:
+        error = self._error
+        if error is not None:
+            raise RuntimeError(f"记录日志写入失败：{error}") from error
+
+    def _drain(self) -> None:
+        if self._writer_thread is not None and self._queue is not None:
+            self._queue.join()
+        self._raise_write_error()
+
     def record_frame(
         self,
         timestamp: float,
@@ -140,29 +215,46 @@ class RuntimeRecorder:
         """记录一帧原始字段。"""
         if self._closed:
             raise RuntimeError("recorder already closed")
-        if self._error is not None:
-            raise RuntimeError("journal write failed; close or recover before recording") from self._error
-        frame = build_frame(
-            self._frame_count,
-            timestamp,
-            fps,
-            curling_state,
-            prediction,
-            ai_decision,
-            plc_request,
-            plc_state,
-        )
+        self._raise_write_error()
         if self._journal is None:
+            frame = build_frame(
+                self._frame_count,
+                timestamp,
+                fps,
+                curling_state,
+                prediction,
+                ai_decision,
+                plc_request,
+                plc_state,
+            )
             self._frames.append(frame)
-        else:
-            line = json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n"
+        elif self._writer_thread is not None and self._queue is not None:
             try:
-                self._journal.write(line)
-                self._journal.flush()
-                now = time.monotonic()
-                if now - self._last_sync >= self.sync_interval:
-                    os.fsync(self._journal.fileno())
-                    self._last_sync = now
+                self._queue.put_nowait((
+                    self._frame_count,
+                    timestamp,
+                    fps,
+                    curling_state,
+                    prediction,
+                    ai_decision,
+                    plc_request,
+                    plc_state,
+                ))
+            except queue.Full:
+                self._dropped_frame_count += 1
+                return
+        else:
+            try:
+                self._write_journal_entry(
+                    self._frame_count,
+                    timestamp,
+                    fps,
+                    curling_state,
+                    prediction,
+                    ai_decision,
+                    plc_request,
+                    plc_state,
+                )
             except OSError as exc:
                 self._error = exc
                 raise
@@ -173,6 +265,7 @@ class RuntimeRecorder:
         if self.path is not None:
             if self._closed:
                 return json.loads(self.path.read_text(encoding="utf-8"))
+            self._drain()
             # 复用持锁句柄读日志，不另开文件。
             self._journal.seek(0)
             try:
@@ -191,6 +284,7 @@ class RuntimeRecorder:
         if self.path is None:
             return None
         if not self._closed:
+            self._drain()
             self._journal.flush()
             os.fsync(self._journal.fileno())
             self._journal.seek(0)
@@ -204,14 +298,29 @@ class RuntimeRecorder:
         """结束记录并落盘，重复调用安全。"""
         if self._closed:
             return None
-        path = self.flush()
-        if self._journal is not None:
-            self._journal.close()
-        self._closed = True
+        try:
+            path = self.flush()
+        except Exception:
+            if self._error is not None:
+                # 日志写入失败，释放文件锁并保留日志，供后续恢复完整帧。
+                self._close_stream()
+            raise
+        self._close_stream()
         if self._journal is not None:
             Path(self._journal.name).unlink()
             _sync_directory(self.path.parent)
         return path
+
+    def _close_stream(self) -> None:
+        if self._writer_thread is not None and self._queue is not None:
+            self._queue.put(self._writer_stop)
+            self._writer_thread.join()
+            self._writer_thread = None
+        try:
+            if self._journal is not None:
+                self._journal.close()
+        finally:
+            self._closed = True
 
     @classmethod
     def recover(cls, path: str | Path) -> Path:

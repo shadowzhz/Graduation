@@ -1,9 +1,8 @@
-"""GStreamer camera backend with explicitly owned BGR frames."""
+"""GStreamer camera backend with explicitly owned BGR/BGRx frames."""
 
 import time
 from fractions import Fraction
 
-import cv2
 import numpy as np
 
 from .types import CameraInfo
@@ -87,7 +86,8 @@ class GStreamerBackend:
         valid_fps, numerator, denominator = structure.get_fraction("framerate")
         if not valid_fps or numerator <= 0 or denominator <= 0:
             raise RuntimeError("GStreamer caps 中帧率无效")
-        if structure.get_value("format") not in ("BGR", "BGRx"):
+        fmt = structure.get_value("format")
+        if fmt not in ("BGR", "BGRx"):
             raise RuntimeError("GStreamer appsink 未协商 BGR/BGRx 输出")
         self.info = CameraInfo(
             device=self._device,
@@ -97,7 +97,7 @@ class GStreamerBackend:
             requested_fps=self.config.requested_fps,
             negotiated_fps=float(numerator) / denominator,
             source_format="MJPG",
-            output_format="BGR",
+            output_format=fmt,
         )
 
     def read(self):
@@ -137,9 +137,8 @@ class GStreamerBackend:
                     "可能存在 stride/offset，不能安全转换"
                 )
             pixels = np.frombuffer(mapped.data, dtype=np.uint8).reshape((height, width, channels))
-            convert_started = time.perf_counter()
-            image = pixels.copy() if channels == 3 else cv2.cvtColor(pixels, cv2.COLOR_BGRA2BGR)
-            convert_ms = 0.0 if channels == 3 else (time.perf_counter() - convert_started) * 1000.0
+            image = pixels.copy()
+            convert_ms = 0.0
         finally:
             buffer.unmap(mapped)
         self.last_read_ms = (time.perf_counter() - started) * 1000.0

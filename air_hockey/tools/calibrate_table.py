@@ -102,6 +102,8 @@ def grab_frame(args) -> np.ndarray:
         while time.monotonic() < deadline:
             frame = camera.get_latest_frame()
             if frame is not None:
+                if frame.image.ndim == 3 and frame.image.shape[2] == 4:
+                    return cv2.cvtColor(frame.image, cv2.COLOR_BGRA2BGR)
                 return frame.image.copy()
             if camera.error is not None:
                 raise SystemExit(f"摄像头采集失败：{camera.error}")
