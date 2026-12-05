@@ -16,34 +16,6 @@ from .. import core_config as core
 from ..physics import apply_friction_velocity, resolve_wall_axis, stone_inside_goal_mouth
 from ..game_state import CurlingState
 
-try:
-    from .. import _core_rs
-except ImportError:
-    _core_rs = None
-
-
-def _physics_cfg_tuple():
-    return (
-        core.RINK_LEFT,
-        core.RINK_RIGHT,
-        core.RINK_TOP,
-        core.RINK_BOTTOM,
-        core.RINK_CENTER_X,
-        core.RINK_CENTER_Y,
-        core.GOAL_LEFT,
-        core.GOAL_RIGHT,
-        core.STONE_RADIUS,
-        core.GOAL_POST_RADIUS,
-        core.MAX_STONE_SPEED,
-        core.STONE_FRICTION_DECELERATION,
-        core.WALL_RESTITUTION,
-        core.WALL_TANGENT_RETENTION,
-        core.GOAL_POST_RESTITUTION,
-        core.MIN_WALL_BOUNCE_SPEED,
-        core.STONE_RESPONSE_ACCELERATION,
-        core.COLLISION_EPSILON,
-    )
-
 _STATE_DIM = 4
 _MEASUREMENT_DIM = 2
 # 单步时间上限，避免长时间丢帧后一次性推进过大
@@ -136,36 +108,6 @@ class KalmanFilter:
         dt = self._elapsed(timestamp)
         previous_measurement = self._last_measurement
         previous_measurement_timestamp = self._last_measurement_timestamp
-        if _core_rs is not None and getattr(_core_rs, "AVAILABLE", False):
-            self._x = np.ascontiguousarray(self._x, dtype=np.float64).copy()
-            self._P = np.ascontiguousarray(self._P, dtype=np.float64).copy()
-            prev_meas = (
-                (float(previous_measurement[0]), float(previous_measurement[1]), float(previous_measurement_timestamp))
-                if previous_measurement is not None and previous_measurement_timestamp is not None
-                else None
-            )
-            self._friction_started = _core_rs.kalman_update_inplace(
-                self._x,
-                self._P,
-                float(x),
-                float(y),
-                dt,
-                timestamp,
-                prev_meas,
-                self.motion_model,
-                self._friction_started,
-                self.measurement_noise,
-                self.acceleration_noise,
-                self.initial_velocity_variance,
-                self.maneuver_gate,
-                _physics_cfg_tuple(),
-            )
-            self._last_timestamp = timestamp
-            self._last_measurement = measurement
-            self._last_measurement_timestamp = timestamp
-            self._remember(confidence, radius)
-            return self._to_curling_state()
-
         self._advance(dt)
 
         H = self._measurement_matrix()
@@ -217,19 +159,6 @@ class KalmanFilter:
         return min(max(timestamp - self._last_timestamp, 0.0), _MAX_DT)
 
     def _advance(self, dt: float) -> None:
-        if _core_rs is not None and getattr(_core_rs, "AVAILABLE", False):
-            self._x = np.ascontiguousarray(self._x, dtype=np.float64).copy()
-            self._P = np.ascontiguousarray(self._P, dtype=np.float64).copy()
-            self._friction_started = _core_rs.kalman_advance_inplace(
-                self._x,
-                self._P,
-                float(dt),
-                self.motion_model,
-                self._friction_started,
-                self.acceleration_noise,
-                _physics_cfg_tuple(),
-            )
-            return
         if self.motion_model == "collision_aware" and self._friction_started and dt > 0.0:
             self._advance_walls(dt)
             return

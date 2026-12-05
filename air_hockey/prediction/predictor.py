@@ -17,34 +17,6 @@ from ..physics import StoneMotion, goal_scorer
 from ..game_state import CurlingState
 from .state import PredictionState
 
-try:
-    from .. import _core_rs
-except ImportError:
-    _core_rs = None
-
-
-def _physics_cfg_tuple():
-    return (
-        core.RINK_LEFT,
-        core.RINK_RIGHT,
-        core.RINK_TOP,
-        core.RINK_BOTTOM,
-        core.RINK_CENTER_X,
-        core.RINK_CENTER_Y,
-        core.GOAL_LEFT,
-        core.GOAL_RIGHT,
-        core.STONE_RADIUS,
-        core.GOAL_POST_RADIUS,
-        core.MAX_STONE_SPEED,
-        core.STONE_FRICTION_DECELERATION,
-        core.WALL_RESTITUTION,
-        core.WALL_TANGENT_RETENTION,
-        core.GOAL_POST_RESTITUTION,
-        core.MIN_WALL_BOUNCE_SPEED,
-        core.STONE_RESPONSE_ACCELERATION,
-        core.COLLISION_EPSILON,
-    )
-
 
 def default_max_simulation_steps(substep: float) -> int:
     """按物理参数推算步数预算：最高速在摩擦下减到停止所需时长再留 25% 余量，且不少于
@@ -110,25 +82,6 @@ class TrajectoryPredictor:
 
         motion = self._normalize_stone(stone_or_x, y, vx, vy)
         source_state = stone_or_x if isinstance(stone_or_x, CurlingState) else CurlingState(x=motion.x, y=motion.y, vx=motion.vx, vy=motion.vy)
-        if _core_rs is not None and getattr(_core_rs, "AVAILABLE", False):
-            trajectory, endpoint, duration = _core_rs.predict_trajectory(
-                motion.x,
-                motion.y,
-                motion.vx,
-                motion.vy,
-                motion.target_vx,
-                motion.target_vy,
-                motion.response_active,
-                list(obstacles),
-                actual_obstacle_radius,
-                substep,
-                point_interval,
-                max_simulation_steps,
-                stop_speed,
-                _physics_cfg_tuple(),
-            )
-            return PredictionState(trajectory, endpoint, duration, source_state)
-
         origin = (motion.x, motion.y)
         collision_distance_sq = (core.STONE_RADIUS + actual_obstacle_radius) ** 2
 

@@ -148,24 +148,15 @@ python3 -u main.py --camera-device /dev/video2 --plc 192.168.0.64 --dry-run --re
 python3 air_hockey/simulation/run_simulation.py
 python3 air_hockey/evaluation/run_evaluation.py --runs 20 --noise 0 --seed 42 --compare-estimators
 
-# 全量自动化回归测试（先按下节构建 Rust 库）
+# 全量自动化回归测试
 python3 tests/run_tests.py
 ```
 
-### 3. Jetson 加速
+### 3. Jetson 部署与硬件解码
 
 在 Jetson 上拉取仓库，沿用设备已有的 Python、NumPy、OpenCV 和 GStreamer。运行入口会导入 Tkinter，缺少时可安装 `python3-tk`。连接 PLC 时沿用设备上已验证的 `python-snap7` 环境。仓库包含两份默认标定文件。若现场相机位置或球台变了，使用对应现场的标定文件。
 
-相机解码会在检测到 NVIDIA 的 `nvv4l2decoder` 和 `nvvidconv` 插件时自动走硬件路径。Rust 库负责加速 HSV 阈值筛选、卡尔曼滤波和轨迹预测。使用系统现有的 C 编译工具，并通过 [Rust 官方安装方式](https://rust-lang.org/tools/install/) 安装稳定版 Rust/Cargo，再在 Jetson 上运行以下命令。
-
-```bash
-git clone https://github.com/shadowzhz/Graduation.git
-cd Graduation
-python3 scripts/build_rust.py
-python3 -c 'from air_hockey import _core_rs; assert _core_rs.AVAILABLE; print("Rust 加速已加载")'
-```
-
-已有仓库时，在仓库目录运行 `git pull --ff-only` 后，从构建步骤继续。构建脚本会生成 `air_hockey/native/lib_core_rs_aarch64.so`。加载成功后，原来的 `python3 main.py` 启动命令会自动使用它。库未构建或无法加载时，程序使用 Python/OpenCV 路径。
+相机解码会在检测到 NVIDIA 的 `nvv4l2decoder` 和 `nvvidconv` 插件时自动走硬件路径，无需额外编译原生扩展，直接通过 `python3 main.py` 即可运行。
 
 ---
 
