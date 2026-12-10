@@ -22,8 +22,9 @@
 - `air_hockey/camera/`：非 Jetson 软件解码直接协商 `BGR` 免除每帧四通道转换拷贝；`_stop_locked` 异常退出确保清理线程与后端引用。
 
 ## 3. 测试与验证状态
-- `python3 tests/run_tests.py`：356 项完整回归通过（含慢球 X 未对齐禁跨球、低速迎击防过冲、身后球抗噪单调回收、后场边角死球清目标、PLC 未确认/受阻防重复下发）。
-- 本机用 snap7 服务端验证通过；**实机机械包络、夹具外扩尺寸与停机时刻 PLC 诊断寄存器待现场实测确认。**
+- 2026-12-09 在 Jetson 的 Python 3.8.10 环境运行 `python3 tests/run_tests.py`，366 项通过。
+- 现场 Jetson 已验证 SSH 启动仿真和相机预览。20W 六核模式下，1280×720 MJPG 硬解单测平均采集 198 FPS，45 秒完整视觉测试平均采集 182 FPS、处理 132 FPS。详见 [Jetson 现场部署复核](docs/Jetson系统.md#2026-12-09-现场部署复核)。
+- 本机用 snap7 服务端验证通过。现场 Jetson 已通过 PLC 有线网络只读访问 DB1（98 字节）和 DB18（54 字节）。**实机机械包络、夹具外扩尺寸与停机时刻 PLC 诊断寄存器待现场实测确认。**
 
 ## 4. PLC 侧待确认 / 待补（TIA 里改，Python 管不到）
 - [ ] FC1 网络 6 两个 MC_MoveAbsolute 的 Position 接的是 `XY轴直线绝对` 哪个下标；确认后把 `_write_payload` 里多写的 Y 去掉。

@@ -24,8 +24,8 @@ class PLCFeedback:
     # 轴自己的故障码（DB18.2 / DB18.6），撞限位、跟随误差等都在这里给出 TIA 里看到的代码
     x_errid: Optional[int] = None
     y_errid: Optional[int] = None
-    # DB18.32 以后的诊断字段 1211C 程序还没写，读到恒为 0
-    mc_error: Optional[bool] = None         # 运动指令 Error / ErrorId（DB18.34.3 / DB18.36）
+    # DB18.56 以后：XY 组 ErrorDetail、网络 6 MC Error 与 RemainingDistance
+    mc_error: Optional[bool] = None         # 运动指令 Error / ErrorId（DB18.58.3 / DB18.60）
     mc_errid: Optional[int] = None
     busy: bool = False
     comm_lost: bool = False
@@ -35,8 +35,9 @@ class PLCFeedback:
     comm_lost_latch: bool = False
     kinematics_error: int = 0               # ErrorDetail.Number：报了什么
     kin_reaction: Optional[int] = None      # ErrorDetail.Reaction：TO 因此做了什么
-    seq_ack: Optional[int] = None           # PLC 已处理到的序号（DB1.94），和本地序号一比就是"落后几条"
+    seq_ack: Optional[int] = None           # PLC 已处理到的序号（DB1.146），和本地序号一比就是"落后几条"
     mc_remaining: Optional[float] = None    # 当前运动还差多远（RemainingDistance）
+    motion_mode: str = "unknown"            # DB1.190.1/2："single" / "linear" / "none" / "conflict" / "unknown"
 
     @property
     def axis_fault(self):

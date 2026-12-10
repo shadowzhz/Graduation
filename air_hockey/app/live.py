@@ -11,6 +11,7 @@ import threading
 import time
 import traceback
 from collections import deque
+from contextlib import ExitStack
 from pathlib import Path
 
 from ..camera import CameraConfig, CameraManager
@@ -18,6 +19,7 @@ from ..control import MotionLimits, PLCLink, PlcControlAdapter
 from ..control.limits import TRAVEL_X_MAX, TRAVEL_X_MIN, TRAVEL_Y_MAX, TRAVEL_Y_MIN
 from ..control.link import TARGET_MAX_AGE
 from ..recording import RuntimeRecorder
+from .diagnostics import PreviewVideo, close_on_interrupt
 from .perf import LatencySamples, build_perf_report, print_latency_report
 from .preview import PreviewBrightness, VisionWindow, encode_preview_ppm
 from .rally import READY_POSITION, RallyController, RallyState
@@ -124,6 +126,7 @@ class LiveSession:
         self.samples = LatencySamples() if self.headless or args.perf_json else None
         self.failure = None
         self.recorder = None
+        self.preview_video = None
         self.plc = None
 
         self.stop = threading.Event()
@@ -222,20 +225,24 @@ class LiveSession:
         processing_thread = threading.Thread(target=self._processing_loop, name="processing", daemon=True)
         processing_thread.start()
 
-        if not self.headless:
-            threading.Thread(target=self._encoding_loop, name="encoder", daemon=True).start()
-            self.window.start(self.preview_lock, self.shared)
-
-        try:
-            if self.headless:
-                self.stop.wait(self.args.benchmark_seconds or None)
-            else:
-                self.window.root.mainloop()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            self.stop.set()
-            self._shutdown(processing_thread)
+        with ExitStack() as recording:
+            try:
+                if self.headless:
+                    self.stop.wait(self.args.benchmark_seconds or None)
+                else:
+                    folder = getattr(self.args, "diagnostics_dir", None)
+                    if folder is not None:
+                        recording.enter_context(close_on_interrupt(self.window.root, self.window.root.quit))
+                        if self.args.diagnostics_video:
+                            self.preview_video = recording.enter_context(PreviewVideo(folder))
+                    threading.Thread(target=self._encoding_loop, name="encoder", daemon=True).start()
+                    self.window.start(self.preview_lock, self.shared)
+                    self.window.root.mainloop()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                self.stop.set()
+                self._shutdown(processing_thread)
 
         if self.failure is not None:
             raise SystemExit(f"实时处理失败：{self.failure}") from self.failure
@@ -419,6 +426,8 @@ class LiveSession:
                     result, self.runtime.table_roi, self.runtime.camera_geometry,
                     brightness.gain(result.frame.image),
                 )
+                if self.preview_video is not None:
+                    self.preview_video.offer(ppm_data, result.frame.timestamp)
                 if self.samples is not None:
                     self.samples.add("preview_encode_ms", (time.perf_counter() - encode_start) * 1000.0)
                 with self.preview_lock:

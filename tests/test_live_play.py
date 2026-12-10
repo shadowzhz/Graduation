@@ -63,7 +63,9 @@ def test_sim_round_reset_gives_the_next_shot_a_fresh_ai_decision():
 class _LiveTable:
     def __init__(self, stone, mallet=READY_POSITION, plc=None):
         self.runtime = VisionRuntime(
-            table_roi=(0, 0, 1280, 720),
+            # 无 Homography 线性映射下 1280 宽会把冰壶横向拉成 ~63px 椭圆，超出 34px 上限；
+            # 600 宽对应横向半轴 ~29.5px，与实台像素尺寸一致。
+            table_roi=(300, 0, 600, 720),
             table_calibration_file=None,
             disable_undistort=True,
         )

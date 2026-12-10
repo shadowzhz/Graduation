@@ -1,7 +1,13 @@
 """预览的缩放、坐标标注和 RGB 像素输出回归。"""
 
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
 import numpy as np
 
+from air_hockey.app.diagnostics import PreviewVideo
 from air_hockey.app.rally import RallyDecision, RallyState
 from air_hockey.app.vision_runtime import VisionResult
 from air_hockey.camera.types import Frame
@@ -96,3 +102,38 @@ def test_preview_brightness_compensates_flicker_and_follows_slowly():
     assert brightness.gain(dark) == 1.33
     # 参考亮度缓慢跟随（每帧 0.5%），不会一帧就跳到新亮度
     assert 119.0 < brightness.reference < 120.0
+
+
+def test_diagnostic_video_uses_the_actual_preview_and_its_source_timestamp():
+    result = make_result(42.0)
+    result.frame.image[:] = (10, 20, 30)
+    ppm = encode_preview_ppm(result, TABLE_ROI, MockGeometry())
+
+    with TemporaryDirectory() as temporary, patch("air_hockey.app.diagnostics.cv2.VideoWriter") as writer:
+        folder = Path(temporary)
+        with PreviewVideo(folder) as recording:
+            recording.offer(ppm, result.frame.timestamp)
+
+        assert writer.call_args.args[-1] == (DISPLAY_WIDTH, 360)
+        frame = writer.return_value.write.call_args.args[0]
+        assert tuple(frame[330, 500]) == (10, 20, 30)
+        stamps = (folder / "preview-timestamps.jsonl").read_text().splitlines()
+        assert [json.loads(line) for line in stamps] == [{"index": 0, "timestamp": result.frame.timestamp}]
+        writer.return_value.release.assert_called_once()
+
+
+def test_diagnostics_summarize_captures_all_axis_and_limit_error_codes():
+    from air_hockey.app.diagnostics import _summarize
+
+    with TemporaryDirectory() as temporary:
+        folder = Path(temporary)
+        (folder / "terminal.log").write_text(
+            "10.0 [PLC] 运动撤销快照: kin=0 轴码 X=16#800C(32780) Y=16#0000(0)\n"
+            "10.1 [PLC] 轴故障码变化: physical=(20.445,-74.040) 轴码 X=16#8004(32772) Y=16#0000(0)\n",
+            encoding="utf-8",
+        )
+        _summarize(folder, None, {"perf_counter": 0.0}, 0)
+        summary = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
+        assert summary["motion_revocations"] == 1
+        assert summary["axis_error_codes"] == {"X 16#800C": 1, "X 16#8004": 1}
+        assert summary["limit_error_codes"] == {"X 16#8004": 1}

@@ -5,7 +5,10 @@
 """
 
 import argparse
+from contextlib import ExitStack
+import json
 import math
+import os
 import sys
 import time
 import tkinter as tk
@@ -47,6 +50,7 @@ from air_hockey.core_config import (
     STONE_STOP_SPEED,
 )
 from air_hockey.ai import AirHockeyAI
+from air_hockey.app.diagnostics import close_on_interrupt, record_window
 from air_hockey.physics import (
     StoneMotion,
     bounce_off_post,
@@ -61,8 +65,11 @@ from air_hockey.prediction import TrajectoryPredictor
 
 
 class AirHockeyGame:
-    def __init__(self, root: tk.Tk, plc_ip: str = None, ui_scale: float = None, plc_rate: float = 30.0) -> None:
+    def __init__(self, root: tk.Tk, plc_ip: str = None, ui_scale: float = None,
+                 plc_rate: float = 30.0, diagnostics_log=None) -> None:
         self.root = root
+        self.diagnostics_log = diagnostics_log
+        self._last_diagnostic_sample = 0.0
         self.ui_scale = float(ui_scale if ui_scale is not None else gui_config.UI_SCALE)
         self.predictor = TrajectoryPredictor()
         self.ai_controller = AirHockeyAI(predictor=self.predictor)
@@ -380,7 +387,26 @@ class AirHockeyGame:
             else:
                 self.plc.clear_target()
         self._render()
+        if self.diagnostics_log is not None and now - self._last_diagnostic_sample >= 0.1:
+            self._record_diagnostic_sample(now)
         self._schedule_game_loop()
+
+    def _record_diagnostic_sample(self, now):
+        self._last_diagnostic_sample = now
+        vx, vy = self.stone.collision_velocity()
+        sample = {
+            "timestamp": now, "running": self.running, "score": self.score_var.get(),
+            "awaiting_serve": self.awaiting_serve, "server": self.current_server,
+            "stone": {"x": self.stone.x, "y": self.stone.y, "vx": vx, "vy": vy},
+            "player": [self.player_x, self.player_y],
+            "ai": [self.ai_x, self.ai_y], "ai_target": [self.ai_target_x, self.ai_target_y],
+            "plc": None if self.plc is None else self.plc.motion_snapshot(),
+        }
+        try:
+            self.diagnostics_log.write(json.dumps(sample, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            print(f"[diag] 仿真数据写入失败：{exc}", flush=True)
+            self.diagnostics_log = None
 
     def _move_player(self, dt) -> None:
         if not self.mouse_control_active:
@@ -449,6 +475,8 @@ class AirHockeyGame:
             return
         for message in self.plc.drain_messages():
             self._flash_status(message)
+            if self.diagnostics_log is not None:
+                print(f"[PLC] {message}", flush=True)
 
         feedback = self.plc.feedback
         # PLC 暂时连着但反馈停止更新时，上一笔位置同样不再可信。
@@ -823,9 +851,24 @@ def main():
 
     root = tk.Tk()
     gui_config.configure_responsive_layout(root)
-    AirHockeyGame(root, plc_ip=args.plc, plc_rate=args.plc_rate)
-    gui_config.center_window(root)
-    root.mainloop()
+    diagnostic_dir = os.getenv("GRADUATION_DIAGNOSTICS_DIR")
+    with ExitStack() as recording:
+        state_log = None
+        if diagnostic_dir:
+            folder = Path(diagnostic_dir)
+            state_log = recording.enter_context(
+                (folder / "sim-state.jsonl").open("w", encoding="utf-8", buffering=1)
+            )
+        game = AirHockeyGame(root, plc_ip=args.plc, plc_rate=args.plc_rate, diagnostics_log=state_log)
+        gui_config.center_window(root)
+        if diagnostic_dir and os.getenv("GRADUATION_DIAGNOSTICS_VIDEO") == "1":
+            recording.enter_context(record_window(root, folder))
+        if not diagnostic_dir:
+            root.mainloop()
+            return
+
+        with close_on_interrupt(root, game._close):
+            root.mainloop()
 
 
 if __name__ == "__main__":

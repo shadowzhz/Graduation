@@ -781,3 +781,35 @@ def test_submitted_targets_respect_both_collision_and_plc_command_bounds():
             pass
         else:
             raise AssertionError(f"非法余量 {bad_margin} 未被拦截")
+
+
+def test_unreachable_recovery_debounces_brief_exit_but_allows_settled_or_fast_incoming():
+    """从死角恢复时：42ms 短暂离开死角不去追；静止满 100ms 可回收；高速来球立即拦截。"""
+    link = PLCLink("offline")
+    bounds = link.reachable_bounds
+    mallet = (300.0, READY_POSITION[1])
+
+    # 场景 1：死角 -> 42ms 间歇低速离开死角（target 保持 None）-> 加速 outgoing 平滑回 READY
+    c1 = RallyController(reachable_bounds=bounds)
+    ai1 = AirHockeyAI(mallet_speed=1000.0, recovery_bounds=bounds)
+    d0 = tick(c1, observation(1.00, x=505.0, y=180.0, vx=0.0, vy=0.0, mallet=mallet, ai=ai1), mallet=mallet)
+    assert d0.state == RallyState.RECOVERING and d0.target is None
+    d1 = tick(c1, observation(1.042, x=480.0, y=260.0, vx=-10.0, vy=10.0, mallet=mallet, ai=ai1), mallet=mallet)
+    assert d1.state == RallyState.RECOVERING and d1.target is None
+    d2 = tick(c1, observation(1.080, x=460.0, y=320.0, vx=0.0, vy=150.0, mallet=mallet, ai=ai1), mallet=mallet)
+    assert d2.target == READY_POSITION
+
+    # 场景 2：死角 -> 回到可达区并连续静止满 100ms -> 正常发起 ATTACKING 回收
+    c2 = RallyController(reachable_bounds=bounds)
+    ai2 = AirHockeyAI(mallet_speed=1000.0, recovery_bounds=bounds)
+    assert tick(c2, observation(2.00, x=505.0, y=180.0, vx=0.0, vy=0.0, mallet=mallet, ai=ai2), mallet=mallet).target is None
+    assert tick(c2, observation(2.05, x=420.0, y=300.0, vx=0.0, vy=0.0, mallet=mallet, ai=ai2), mallet=mallet).target is None
+    settled = tick(c2, observation(2.16, x=420.0, y=300.0, vx=0.0, vy=0.0, mallet=mallet, ai=ai2), mallet=mallet)
+    assert settled.state == RallyState.ATTACKING and settled.target is not None and settled.target != READY_POSITION
+
+    # 场景 3：死角 -> 下一帧明确高速 incoming -> 不延迟，立即 ATTACKING 拦截
+    c3 = RallyController(reachable_bounds=bounds)
+    ai3 = AirHockeyAI(mallet_speed=1000.0, recovery_bounds=bounds)
+    assert tick(c3, observation(3.00, x=505.0, y=180.0, vx=0.0, vy=0.0, mallet=mallet, ai=ai3), mallet=mallet).target is None
+    fast_in = tick(c3, observation(3.02, x=420.0, y=300.0, vx=0.0, vy=-300.0, mallet=mallet, ai=ai3), mallet=mallet)
+    assert fast_in.state == RallyState.ATTACKING and fast_in.target is not None

@@ -32,8 +32,7 @@ def crop_roi(image, roi):
 
 # 转换颜色空间，BGR/BGRx -> HSV / LAB
 def convert_color(image, color_space):
-    if image.ndim == 3 and image.shape[2] == 4:
-        image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+    # OpenCV accepts BGRx here and ignores its fourth channel.
     if color_space == "hsv":
         return cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     if color_space in ("lab", "l*a*b*"):

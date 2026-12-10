@@ -52,6 +52,7 @@ MIDLINE_HYSTERESIS = 17.0          # 中线迟滞带（球台单位，约 16mm�
 OUTGOING_ENTER_VY = 45.0           # 进入放手回位的速度门槛（高于 28~30 慢球抖动带，低于 60+ 真实击出球）
 OUTGOING_EXIT_VY = 15.0            # 退出放手回位的速度门槛（高于静止阈值 8.0，覆盖 ±15 卡尔曼速度噪声）
 STATE_DWELL_SECONDS = 0.03         # 最小状态驻留时间（30ms），防止单帧图像噪点引起状态来回抽搐
+UNREACHABLE_RECOVER_DEBOUNCE_SECONDS = 0.10  # 离开不可达死角后的静止去抖（100ms），避免人手拨球瞬间触发大跨度回收再急反转
 
 
 class RallyController:
@@ -68,6 +69,8 @@ class RallyController:
         self._last_active_state = RallyState.WAITING
         self._state_changed_at = 0.0
         self._letting_go = False
+        self._unreachable_active = False
+        self._unreachable_clear_since = None
 
     def reset(self) -> None:
         """清掉跨球记忆：换轨迹、无效状态、撤权/回零/重连后不能复活旧目标。"""
@@ -78,6 +81,8 @@ class RallyController:
         self._last_active_state = RallyState.WAITING
         self._state_changed_at = 0.0
         self._letting_go = False
+        self._unreachable_active = False
+        self._unreachable_clear_since = None
 
     def _forget_puck(self) -> None:
         """目标被判无效时清掉遮挡保持与回位迟滞，避免下一帧恢复旧目标。"""
@@ -186,32 +191,58 @@ class RallyController:
                     reason = (f"puck unreachable (stopped at y={stone.y:.0f}, "
                               f"no goal-side contact): target cleared; move puck manually")
                     self._last_target = None
+                    self._unreachable_active = True
+                    self._unreachable_clear_since = None
                 else:
-                    if machine_half and puck_stopped:
-                        # 死球（冰壶在自己半场停住）必须上去回收，否则回合停住
-                        reason = "machine-half puck stopped: retrieve"
-                    elif machine_half:
-                        reason = "machine-half puck moving: pursue"
-                    else:
-                        reason = "human-half puck: defend/prepare"
-                    if held_state and self._last_target is not None:
-                        # 驻留只锁策略对应的纵向位置，横向拦截点继续跟最新决策走：
-                        # 整个坐标冻住会把 X 也压 80ms，随后再一起跳，拦快球更吃反应。
-                        target = (decision.target_x, self._last_target[1])
-                    else:
-                        target = (decision.target_x, decision.target_y)
-                    # 防守线后方（后场盲区边缘）不保留遮挡保持目标，避免盲区丢帧/重现时来回乱跑
-                    self._last_target = None if stone.y < core.AI_HOME_Y else target
-                    self._last_active_state = self.state
+                    debouncing_unreachable = False
+                    if not machine_half:
+                        self._unreachable_active = False
+                        self._unreachable_clear_since = None
+                    elif self._unreachable_active:
+                        if direction == "incoming" and stone.speed > OUTGOING_ENTER_VY:
+                            self._unreachable_active = False
+                            self._unreachable_clear_since = None
+                        else:
+                            if self._unreachable_clear_since is None:
+                                self._unreachable_clear_since = now
+                            if now - self._unreachable_clear_since < UNREACHABLE_RECOVER_DEBOUNCE_SECONDS:
+                                debouncing_unreachable = True
+                                self.state = RallyState.RECOVERING
+                                target = None
+                                self._last_target = None
+                                reason = "puck leaving unreachable zone: debounce before retrieve"
+                            else:
+                                self._unreachable_active = False
+                                self._unreachable_clear_since = None
+                    if not debouncing_unreachable:
+                        if machine_half and puck_stopped:
+                            # 死球（冰壶在自己半场停住）必须上去回收，否则回合停住
+                            reason = "machine-half puck stopped: retrieve"
+                        elif machine_half:
+                            reason = "machine-half puck moving: pursue"
+                        else:
+                            reason = "human-half puck: defend/prepare"
+                        if held_state and self._last_target is not None:
+                            # 驻留只锁策略对应的纵向位置，横向拦截点继续跟最新决策走：
+                            # 整个坐标冻住会把 X 也压 80ms，随后再一起跳，拦快球更吃反应。
+                            target = (decision.target_x, self._last_target[1])
+                        else:
+                            target = (decision.target_x, decision.target_y)
+                        # 防守线后方（后场盲区边缘）不保留遮挡保持目标，避免盲区丢帧/重现时来回乱跑
+                        self._last_target = None if stone.y < core.AI_HOME_Y else target
+                        self._last_active_state = self.state
             else:
                 reason = "puck moving away; READY"
                 # 主动回 READY 时清掉旧目标，否则之后一次遮挡会把陈旧的追击点复活
                 self._last_target = None
+                self._unreachable_active = False
+                self._unreachable_clear_since = None
             # 保持期只能从真实观测算起：漏检帧的 stone 是 Kalman 外推值，
             # 用当前帧时间续期会让低帧率下的遮挡保持被盲预测帧无限拉长。
             self._last_seen_at = (result.track.last_timestamp
                                   if result.track is not None else now)
         else:
+            self._unreachable_clear_since = None
             # 遮挡保持（见 OCCLUSION_* 常量）
             if (self._last_target is not None
                     and 0 <= now - self._last_seen_at <= OCCLUSION_HOLD_SECONDS

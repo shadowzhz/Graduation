@@ -1,4 +1,4 @@
-"""S7-1200 两轴绝对定位目标与断故障互锁的全内存传输测试；不触达实机。"""
+"""S7-1500T（CPU 1511T-1 PN，项目22）双单轴绝对定位目标与断故障互锁的全内存传输测试；不触达实机。"""
 
 import struct
 import time
@@ -30,8 +30,8 @@ def memory_binding():
 
 class MemoryS7:
     def __init__(self):
-        # 长度与 1211kongqi 工程一致：读超过 DB 实际长度在真 PLC 上会失败
-        self.db = {1: bytearray(120), 18: bytearray(54)}
+        # 长度与 项目22 工程一致：读超过 DB 实际长度在真 PLC 上会失败
+        self.db = {1: bytearray(192), 18: bytearray(96)}
         self.db[1][1] = 0x0C  # enabled；home Done 脉冲已经结束
         self.db[18][0] = 0x08  # 轴已就绪
         self.moves = []
@@ -101,7 +101,7 @@ class MemoryS7:
             self.moves.append(self.pending_payload)
             self.pending_payload = None
             return
-        assert (db, start, len(data)) == (1, protocol.MOTION_BLOCK_START, 16)
+        assert (db, start, len(data)) == (1, protocol.MOTION_BLOCK_START, protocol.MOTION_BLOCK_SIZE)
         self.operations.append(("payload", db, start, data))
         if self.fail_payload:
             raise RuntimeError("payload write failed")
@@ -182,8 +182,10 @@ def until(predicate, seconds=2.0):
     return predicate()
 
 
-def f32(value):
-    return struct.unpack(">f", struct.pack(">f", value))[0]
+def unpack_xy(move):
+    x, _unused2, y, _unused4, buffer_mode = struct.unpack(">ddddi", move)
+    assert buffer_mode == protocol.LINEAR_BUFFER_MODE
+    return x, y
 
 
 @memory_binding()
@@ -194,15 +196,58 @@ def test_target_block_layout_and_circular_bit_survive():
         plc.zone = (core.RINK_LEFT, core.RINK_RIGHT, core.RINK_TOP, core.RINK_CENTER_Y)
         assert plc.send_linear_move(core.RINK_RIGHT, core.RINK_CENTER_Y)
         move = plc.transport.moves[-1]
-        # XY轴直线绝对 Array[1..4] of Real：[1]=X，[2] 和 [3] 都写 Y（PLC 用哪个下标未导出）
-        x, y = f32(DEFAULT_LIMITS.command_x_max), f32(DEFAULT_LIMITS.command_y_max)
-        assert struct.unpack(">ffff", move) == (x, y, y, 0.0)
+        # XY轴直线绝对[1..4] (X=[1], Y=[3]) + buffermode=5（直线插补混合，单轴忽略）
+        x, y = float(DEFAULT_LIMITS.command_x_max), float(DEFAULT_LIMITS.command_y_max)
+        assert struct.unpack(">ddddi", move) == (x, 0.0, y, 0.0, protocol.LINEAR_BUFFER_MODE)
         assert plc.transport.operations[-2:] == [
             ("payload", 1, protocol.MOTION_BLOCK_START, move),
             ("sequence", 1, protocol.COMM_SEQ_OFFSET, struct.pack(">i", plc.sequence))]
         assert plc.transport.db[1][0] == 0  # 不能覆盖使能与复位控制位
     finally:
         plc.disconnect()
+
+
+@memory_binding()
+def test_motion_mode_switch_is_mutually_exclusive_and_read_back():
+    client = MemoryPLC()
+    link = PLCLink("memory", period=0.02, client_factory=lambda *args: client)
+    link.start()
+    try:
+        assert until(lambda: link.feedback.valid and link.feedback.plc_echo_ok)
+        assert link.feedback.motion_mode == "none"
+
+        # 从未选切换：优先切到单轴定位，先清直线位再置单轴位
+        sent, wanted = link.toggle_motion_mode()
+        assert sent and wanted == "single"
+        assert until(lambda: link.feedback.motion_mode == "single")
+        mode_ops = [op for op in client.transport.operations
+                    if op[0] == "bit" and op[1] == 1 and op[2] == protocol.MODE_CTRL_BYTE]
+        assert mode_ops[-2:] == [
+            ("bit", 1, protocol.MODE_CTRL_BYTE, protocol.MODE_LINEAR_BIT, False),
+            ("bit", 1, protocol.MODE_CTRL_BYTE, protocol.MODE_SINGLE_BIT, True),
+        ]
+
+        # 再切到直线插补：必须先清单轴位再置直线位，绝不同时为 1
+        sent, wanted = link.toggle_motion_mode()
+        assert sent and wanted == "linear"
+        assert until(lambda: link.feedback.motion_mode == "linear")
+        mode_ops = [op for op in client.transport.operations
+                    if op[0] == "bit" and op[1] == 1 and op[2] == protocol.MODE_CTRL_BYTE]
+        assert mode_ops[-2:] == [
+            ("bit", 1, protocol.MODE_CTRL_BYTE, protocol.MODE_SINGLE_BIT, False),
+            ("bit", 1, protocol.MODE_CTRL_BYTE, protocol.MODE_LINEAR_BIT, True),
+        ]
+
+        # 外部把两位同时置 1 时能识别 conflict，且一键切回互斥单轴
+        client.transport.db[1][protocol.MODE_CTRL_BYTE] |= (
+            (1 << protocol.MODE_LINEAR_BIT) | (1 << protocol.MODE_SINGLE_BIT)
+        )
+        assert until(lambda: link.feedback.motion_mode == "conflict")
+        sent, wanted = link.toggle_motion_mode()
+        assert sent and wanted == "single"
+        assert until(lambda: link.feedback.motion_mode == "single")
+    finally:
+        assert link.stop(timeout=2.0)
 
 
 @memory_binding()
@@ -274,14 +319,14 @@ def test_plc_game_zone_edges_and_epsilon_tolerance():
             client.reset_tracking()
             assert client.send_linear_move(*game_point)
             move = client.transport.moves[-1]
-            assert struct.unpack(">ff", move[:8]) == (f32(physical_point[0]), f32(physical_point[1]))
+            assert unpack_xy(move) == (float(physical_point[0]), float(physical_point[1]))
 
         client.reset_tracking()
         assert client.send_linear_move(left - COORD_EPSILON / 2,
                                        top - COORD_EPSILON / 2)
         move = client.transport.moves[-1]
-        assert struct.unpack(">ff", move[:8]) == (
-            f32(DEFAULT_LIMITS.command_x_min), f32(DEFAULT_LIMITS.command_y_min))
+        assert unpack_xy(move) == (
+            float(DEFAULT_LIMITS.command_x_min), float(DEFAULT_LIMITS.command_y_min))
 
         before = len(client.transport.moves)
         assert not client.send_linear_move(left - COORD_EPSILON * 2, top)
@@ -730,7 +775,7 @@ def test_connection_and_motion_preserve_other_bits_with_modern_clients():
                 assert client.send_linear_move(300, 180)
                 assert client.disable_axes()
                 assert transport.db[1][0] == 0x0D
-                assert struct.unpack_from(">f", transport.moves[0])[0] == f32(client.game_to_physical(300, 180)[0])
+                assert unpack_xy(transport.moves[0])[0] == float(client.game_to_physical(300, 180)[0])
             finally:
                 client.disconnect()
         transport = factory()
@@ -807,14 +852,14 @@ def test_sequence_does_not_advance_on_deadzone_skip():
         #   （若一开始就放在目标上，新逻辑会正确地判定"已经到位、不用发"。）
         #   必须在 enable 之前写好，否则和工作线程的周期抢时序（测试会抖）。
         px, py = client.game_to_physical(250, 150)
-        struct.pack_into(">ff", client.transport.db[1], protocol.X_POS_OFFSET, px, py)
+        struct.pack_into(">dd", client.transport.db[1], protocol.X_POS_OFFSET, px, py)
         assert link.enable_axes() and until(lambda: link.armed)
         assert link.set_target(300, 180)
         assert until(lambda: len(client.transport.moves) >= 1)
         # ★ 轴走到目标处：写进去之后要**等反馈确认**，否则下一句可能在
         #   工作线程读到新位置之前就判定了（会偶发失败）。
         px, py = client.game_to_physical(300, 180)
-        struct.pack_into(">ff", client.transport.db[1], protocol.X_POS_OFFSET, px, py)
+        struct.pack_into(">dd", client.transport.db[1], protocol.X_POS_OFFSET, px, py)
         assert until(lambda: abs(link.feedback.x - 300.0) < 1.0
                      and abs(link.feedback.y - 180.0) < 1.0)
         sent = struct.unpack_from(">i", client.transport.db[1], protocol.COMM_SEQ_OFFSET)[0]
@@ -847,7 +892,7 @@ def test_target_is_resent_when_axis_never_arrived():
         moves = len(client.transport.moves)
         # PLC 空闲，轴的实际位置离目标很远（模拟"根本没走到"），而目标不再变化
         far_x, far_y = client.game_to_physical(300, 320)
-        struct.pack_into(">ff", client.transport.db[1], protocol.X_POS_OFFSET, far_x, far_y)
+        struct.pack_into(">dd", client.transport.db[1], protocol.X_POS_OFFSET, far_x, far_y)
         cycles = link.cycle_count
         assert until(lambda: link.cycle_count >= cycles + 4)
         # 空闲但未到位时必须继续下发，不能因为"目标没变"就一条都不发
@@ -871,9 +916,15 @@ def test_busy_target_is_not_requeued_but_changed_and_idle_targets_are_sent():
         assert until(lambda: link.cycle_count >= cycles + 4)
         assert len(client.transport.moves) == 1
 
+        # < DEAD_ZONE_MM 的微步抖动在 busy 时必须跳过，不重触发作业
         assert link.set_target(350.1, 250.1)
         cycles = link.cycle_count
         assert until(lambda: link.cycle_count >= cycles + 3)
+        assert len(client.transport.moves) == 1
+
+        # >= DEAD_ZONE_MM 且 < 10mm 的修正仍应立即下发
+        assert link.set_target(356.0, 250.0)
+        assert until(lambda: len(client.transport.moves) >= 2)
         assert len(client.transport.moves) == 2
 
         assert link.set_target(450, 220)
@@ -1008,7 +1059,7 @@ def test_position_inside_physical_limits_can_arm_outside_command_margin():
     link = None
     try:
         client = MemoryPLC()
-        struct.pack_into(">ff", client.transport.db[1], protocol.X_POS_OFFSET, 0, -100)
+        struct.pack_into(">dd", client.transport.db[1], protocol.X_POS_OFFSET, 0, -100)
         link = PLCLink("memory", period=0.03,
                        client_factory=lambda *args: client, limits=limits)
         link.start()
@@ -1017,7 +1068,7 @@ def test_position_inside_physical_limits_can_arm_outside_command_margin():
         assert link.enable_axes() and until(lambda: link.armed)
         assert link.set_target(300, 180)
         assert until(lambda: client.last_send_state == "sent")
-        px, py = struct.unpack(">ff", client.transport.moves[-1][:8])
+        px, py = unpack_xy(client.transport.moves[-1])
         assert limits.command_x_min <= px <= limits.command_x_max
         assert limits.command_y_min <= py <= limits.command_y_max
         assert link.armed
@@ -1040,14 +1091,14 @@ def test_position_past_travel_does_not_trip_software_limit():
         try:
             assert until(lambda: link.feedback.valid and link.feedback.plc_echo_ok)
             assert link.enable_axes() and until(lambda: link.armed)
-            struct.pack_into(">ff", client.transport.db[1], protocol.X_POS_OFFSET, x, y)
+            struct.pack_into(">dd", client.transport.db[1], protocol.X_POS_OFFSET, x, y)
             cycles = link.cycle_count
             assert until(lambda: link.cycle_count >= cycles + 3)
             assert link.armed
             # 从越界位置往回走：指令不比当前位置更往外
             assert link.set_target(300, 180)
             assert until(lambda: client.last_send_state == "sent")
-            px, py = struct.unpack(">ff", client.transport.moves[-1][:8])
+            px, py = unpack_xy(client.transport.moves[-1])
             assert min(DEFAULT_LIMITS.command_x_min, x) <= px <= max(DEFAULT_LIMITS.command_x_max, x)
             assert min(DEFAULT_LIMITS.command_y_min, y) <= py <= max(DEFAULT_LIMITS.command_y_max, y)
         finally:
@@ -1114,9 +1165,42 @@ def test_pending_arm_target_cannot_cross_authorization_generation():
 
 @memory_binding()
 def test_busy_sub_10mm_corrections_send_but_same_real_endpoint_does_not():
-    """运动中X/Y小修正可下发；相同PLC REAL目标不反复启动作业。"""
+    """运动中 >= 3mm 小修正可下发；< 3mm 微步与相同 PLC REAL 目标不反复启动作业。"""
     for axis in ('x', 'y'):
-        for delta in (0.1, 1.0, 2.9, 9.9):
+        for delta in (0.01, 0.1, 1.0, 2.9):
+            client = MemoryPLC()
+            assert client.connect()
+            try:
+                client.actual_busy = True
+                client.actual_game = (300, 180)
+                assert client.send_linear_move(350, 250)
+                px, py = client.last_phys_x, client.last_phys_y
+                target = client.physical_to_game(px + (delta if axis == 'x' else 0),
+                                                 py + (delta if axis == 'y' else 0))
+                assert client.send_linear_move(*target)
+                assert len(client.transport.moves) == 1, (axis, delta)
+                assert client.last_send_state == "pending"
+            finally:
+                client.disconnect()
+
+        # 未确认窗口（busy=False 但 seq_ack 未追上）同样阻止 < 3mm 微步抖动
+        client = MemoryPLC()
+        assert client.connect()
+        try:
+            client.actual_busy = False
+            client.actual_game = (300, 180)
+            assert client.send_linear_move(350, 250)
+            client.actual_seq_ack = client.sequence - 1
+            px, py = client.last_phys_x, client.last_phys_y
+            target = client.physical_to_game(px + (0.5 if axis == 'x' else 0),
+                                             py + (0.5 if axis == 'y' else 0))
+            assert client.send_linear_move(*target)
+            assert len(client.transport.moves) == 1
+            assert client.last_send_state == "pending"
+        finally:
+            client.disconnect()
+
+        for delta in (3.1, 5.0, 9.9):
             client = MemoryPLC()
             assert client.connect()
             try:
@@ -1173,3 +1257,35 @@ def test_unacked_sequence_and_stalled_axis_do_not_spam_duplicate_moves():
         assert client.last_send_state == "sent"
     finally:
         client.disconnect()
+
+
+@memory_binding()
+def test_axis_error_id_change_after_revocation_is_logged_once():
+    """撤权后再出现的硬限位码（如先 16#800C 后 16#8004）必须记入消息，且同码不刷屏。"""
+    client = MemoryPLC()
+    link = PLCLink("memory", period=0.02, client_factory=lambda *args: client)
+    link.start()
+    try:
+        assert until(lambda: link.feedback.valid and link.feedback.plc_echo_ok)
+        assert link.enable_axes() and until(lambda: link.armed)
+        link.drain_messages()
+
+        # DB18.2..3 为 X 轴 ERRORID；先触发 16#800C + x_err 撤权
+        client.transport.db[18][protocol.COMM_X_ERRID_OFFSET:protocol.COMM_X_ERRID_OFFSET + 2] = (0x800C).to_bytes(2, "big")
+        client.transport.db[18][protocol.COMM_BYTE] |= (1 << protocol.COMM_X_ERR_BIT)
+        assert until(lambda: not link.armed and link.feedback.x_errid == 0x800C)
+        first_msgs = link.drain_messages()
+        assert any("运动撤销快照" in m and "X=16#800C" in m for m in first_msgs), first_msgs
+
+        # 随后 X 轴 ERRORID 变为 16#8004（硬限位），应额外输出一次变化消息
+        client.transport.db[18][protocol.COMM_X_ERRID_OFFSET:protocol.COMM_X_ERRID_OFFSET + 2] = (0x8004).to_bytes(2, "big")
+        assert until(lambda: link.feedback.x_errid == 0x8004)
+        second_msgs = link.drain_messages()
+        assert any("轴故障码变化" in m and "X=16#8004" in m for m in second_msgs), second_msgs
+
+        # 故障码保持不变时，后续周期不应重复刷屏
+        cycles = link.cycle_count
+        assert until(lambda: link.cycle_count >= cycles + 3)
+        assert link.drain_messages() == []
+    finally:
+        assert link.stop(timeout=2.0)

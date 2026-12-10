@@ -17,7 +17,7 @@ from .interface import PLCInterface
 from .latency import LatencyProbe
 from .limits import (
     DEFAULT_LIMITS, DEFAULT_ZONE, TRAVEL_X_MAX, TRAVEL_X_MIN, TRAVEL_Y_MAX, TRAVEL_Y_MIN,
-    game_to_physical, physical_to_game, validate_game_point, validated_zone,
+    game_to_physical, game_to_physical_raw, physical_to_game, validate_game_point, validated_zone,
 )
 from .protocol import (
     AXIS_NAMES,
@@ -224,17 +224,24 @@ class PLCLink:
         now = time.perf_counter()
         with self._lock:
             feedback, sent, armed = self._feedback, self._sent_snapshot, self._armed
+            arm_generation = self._arm_generation
         if not feedback.valid:
             return None
+        physical_x, physical_y = game_to_physical_raw(self.zone, feedback.x, feedback.y)
         snapshot = {
             "age": now - feedback.stamp, "x": feedback.x, "y": feedback.y,
             "busy": bool(feedback.busy), "armed": bool(armed),
+            "arm_generation": arm_generation, "x_mm": physical_x, "y_mm": physical_y,
+            "x_error_id": feedback.x_errid, "y_error_id": feedback.y_errid,
+            "x_error": feedback.x_err, "y_error": feedback.y_err,
+            "group_stop": feedback.group_stop, "comm_lost_latch": feedback.comm_lost_latch,
             "seq_ack": feedback.seq_ack, "remaining": feedback.mc_remaining, "sent": None,
         }
         if sent is not None:
             try:
                 sent_x, sent_y = self.physical_to_game(sent[1], sent[2])
-                snapshot["sent"] = {"age": now - sent[0], "x": sent_x, "y": sent_y}
+                snapshot["sent"] = {"age": now - sent[0], "x": sent_x, "y": sent_y,
+                                    "x_mm": sent[1], "y_mm": sent[2]}
             except (ValueError, OverflowError):
                 pass
         return snapshot
@@ -320,7 +327,7 @@ class PLCLink:
         return self.set_axis_enable(axis, wanted), wanted
 
     def home_axis(self, axis):
-        """单轴回零。当前 MC_Home Mode=0：不移动，直接把当前位置设为原点（见 PLCInterface.home_axis）。"""
+        """单轴回零。当前 MC_Home Mode=3：主动寻找参考点开关（见 PLCInterface.home_axis）。"""
         axis = str(axis).lower()
         if axis not in AXIS_NAMES:
             return False
@@ -342,9 +349,27 @@ class PLCLink:
         return self._queue_disarmed_command("轴复位", self._client.axes_reset)
 
     def set_cylinder(self, on):
-        """开关气缸启动（DB1.118.0）。不改变轴授权/目标状态。"""
+        """开关气缸启动（DB1.190.0）。不改变轴授权/目标状态。"""
         return self._run_on_worker("气缸" + ("开" if on else "关"),
                                    lambda: self._client.set_cylinder(on))
+
+    def set_motion_mode(self, mode):
+        """互斥切换运动模式（'single'=单轴绝对 / 'linear'=直线插补）。清当前目标但不撤使能。"""
+        if mode not in ("single", "linear"):
+            return False
+        label = "单轴定位" if mode == "single" else "直线插补"
+
+        def _switch():
+            self.clear_target()
+            return self._client.set_motion_mode(mode)
+
+        return self._run_on_worker(f"切{label}", _switch)
+
+    def toggle_motion_mode(self):
+        """按当前 PLC 回读模式在单轴定位与直线插补间切换；未选/冲突时优先切回单轴。"""
+        current = self.feedback.motion_mode
+        wanted = "linear" if current == "single" else "single"
+        return self.set_motion_mode(wanted), wanted
 
     def drain_messages(self):
         messages = []
@@ -468,6 +493,7 @@ class PLCLink:
                 kin_reaction=status["kin_reaction"],
                 seq_ack=status["seq_ack"],
                 mc_remaining=status["mc_remaining"],
+                motion_mode=status.get("motion_mode", "unknown"),
             )
             return self._feedback
 
@@ -566,6 +592,13 @@ class PLCLink:
                 f"intent={interrupted_target} "
                 f"last_sent=({client.last_phys_x},{client.last_phys_y}) "
                 f"step_mm={client.last_send_dist_mm}"
+            )
+        elif ((feedback.x_errid, feedback.y_errid) != (previous.x_errid, previous.y_errid)
+              and any(code not in (None, 0) for code in (feedback.x_errid, feedback.y_errid))):
+            # 撤销后新出现的轴码（如先 16#800C 驱动报警，100ms 后才报 16#8004 硬限位）也要落盘
+            self._messages.put(
+                f"轴故障码变化: physical=({status['x_pos']:.3f},{status['y_pos']:.3f}) "
+                + feedback.fault_detail()
             )
         # Network I/O is never under the lock. Cancellation of an already executing
         # db_write cannot be guaranteed; no subsequent target remains queued.

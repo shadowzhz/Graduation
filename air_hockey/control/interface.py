@@ -24,7 +24,8 @@ from .protocol import (
     COMM_Y_ERRID_OFFSET, COMM_Y_ERR_BIT, COMM_Y_ERR_OFFSET, DB_COMM, DB_MOTION,
     CYLINDER_BYTE, CYLINDER_START_BIT,
     GROUP_COMM_LOST_LATCH_BIT, GROUP_CTRL_BYTE, GROUP_RESET_BIT, GROUP_STOP_BIT,
-    HOMING_BYTE, MOTION_BLOCK_START, MOTION_BUSY_BYTE, MOTION_CMD_BYTE,
+    HOMING_BYTE, LINEAR_BUFFER_MODE, MODE_CTRL_BYTE, MODE_LINEAR_BIT, MODE_SINGLE_BIT,
+    MOTION_BLOCK_START, MOTION_BUSY_BYTE, MOTION_CMD_BYTE,
     MOTION_STATUS_BYTE, STATUS_READ_SIZE, STATUS_READ_START,
     X_POS_OFFSET, Y_POS_OFFSET,
 )
@@ -32,7 +33,7 @@ from .protocol import (
 DEAD_ZONE_MM = 3.0
 MAX_IDLE_RESENDS = 2
 
-# Busy 时只跳过 PLC REAL 编码完全相同的终点，不设终点变化距离门槛。
+# 轴忙或未确认时，小于 DEAD_ZONE_MM 的终点变化跳过，>= DEAD_ZONE_MM 立即下发（不再保留旧 10mm 门槛）。
 
 class PLCInterface:
     """Blocking S7 transport, exclusively operated by PLCLink's worker."""
@@ -200,8 +201,8 @@ class PLCInterface:
     def home_axis(self, axis):
         """单轴回零（脉冲 DB1.1.0 / 1.1）。
 
-        当前 TIA 里 MC_Home 的 Mode 没接线 = 0：轴不会动，PLC 直接把当前位置设为原点。
-        轴不在参考位置时按下，坐标系随之错位、命令包络失效，只剩硬件限位开关兜底。
+        项目22 FC1 网络 3 的 MC_HOME 为 Mode=3（主动回原点，使用参考点开关）：
+        触发后轴会实际移动寻找参考点开关，上机前务必确认参考点开关与方向安全。
         """
         return self._write_command_bit(HOMING_BYTE, AXIS_HOME_BITS.get(axis))
 
@@ -221,9 +222,31 @@ class PLCInterface:
         return self._write_command_bit(GROUP_CTRL_BYTE, GROUP_RESET_BIT) and ok
 
     def set_cylinder(self, on):
-        """DB1.118.0 气缸启动：开关量，状态由界面持有（PLC 无回读）。"""
+        """DB1.190.0 气缸启动：开关量，状态由界面持有（PLC 无回读）。"""
         self._write_bool(DB_MOTION, CYLINDER_BYTE, CYLINDER_START_BIT, bool(on))
         return True
+
+    def set_motion_mode(self, mode):
+        """互斥切换 DB1.190.1（直线插补启动）与 DB1.190.2（单绝对值启动）。
+
+        严格先关旧模式、再开新模式，避免两路同时为 TRUE 导致网络 6/7 抢轴。
+        """
+        if mode not in ("single", "linear"):
+            raise ValueError(f"unsupported motion mode: {mode!r}")
+        if not self.connected:
+            return False
+        off_bit, on_bit = (
+            (MODE_LINEAR_BIT, MODE_SINGLE_BIT) if mode == "single"
+            else (MODE_SINGLE_BIT, MODE_LINEAR_BIT)
+        )
+        try:
+            self._write_bool(DB_MOTION, MODE_CTRL_BYTE, off_bit, False)
+            self._write_bool(DB_MOTION, MODE_CTRL_BYTE, on_bit, True)
+            self.reset_tracking()
+            return True
+        except Exception:
+            self._connected = False
+            return False
 
     def game_to_physical(self, x, y):
         return game_to_physical(self.zone, self.limits, x, y, self.clamp_stats)
@@ -244,17 +267,18 @@ class PLCInterface:
         except (ValueError, OverflowError):
             self.last_send_state = "invalid"
             return None
-        same_real_endpoint = (
+        same_lreal_endpoint = (
             self.last_phys_x is not None
-            and struct.pack(">ff", phys_x, phys_y)
-            == struct.pack(">ff", self.last_phys_x, self.last_phys_y)
+            and struct.pack(">dd", phys_x, phys_y)
+            == struct.pack(">dd", self.last_phys_x, self.last_phys_y)
         )
         unacked_in_flight = (
-            self.actual_seq_ack not in (None, 0)
+            self.last_phys_x is not None
+            and self.actual_seq_ack not in (None, 0)
             and self.actual_seq_ack != self.sequence
         )
-        # 执行中或上一条指令序号尚未被 PLC 确认时，仅去重相同 REAL 终点，避免同点重复触发作业。
-        if (self.actual_busy or unacked_in_flight) and same_real_endpoint:
+        # 执行中或上一条指令序号尚未被 PLC 确认时，仅去重相同 LREAL 终点，避免同点重复触发作业。
+        if (self.actual_busy or unacked_in_flight) and same_lreal_endpoint:
             self.last_send_state = "pending"
             return None
         # 起点：优先用上次真正发出去的位置，还没有就用轴的实际位置。
@@ -269,9 +293,13 @@ class PLCInterface:
         if origin_x is None:
             return phys_x, phys_y, None
         distance = max(abs(phys_x - origin_x), abs(phys_y - origin_y))
-        # 同点：轴也已到位就跳过；空闲但未到位时有限次重发，执行中或未确认的同点已在上面跳过。
+        # 同点：轴忙或上一条未确认时跳过微步，防止视觉抖动持续重触发；
+        # 空闲且已确认时，轴已到位就跳过，未到位则有限次重发。
         if distance < DEAD_ZONE_MM:
-            if self.actual_busy or unacked_in_flight:
+            if self.last_phys_x is not None and (self.actual_busy or unacked_in_flight):
+                self.last_send_state = "pending"
+                return None
+            if self.actual_busy:
                 return phys_x, phys_y, distance
             actual_gap = None
             ax = ay = None
@@ -302,9 +330,9 @@ class PLCInterface:
         return phys_x, phys_y, distance
 
     def _write_payload(self, phys_x, phys_y):
-        # ponytail: 工程档案没导出 Position 的数组下标，Y 同时写 [2]、[3]；TIA 里确认后去掉多余那个。
+        # DB1.20..55（36 字节）：XY轴直线绝对[1..4] (X=[1], Y=[3]) + buffermode=5（MC_MoveLinearAbsolute 仅支持 1/2/5，单轴忽略）。
         self._client.db_write(DB_MOTION, MOTION_BLOCK_START,
-                              struct.pack(">ffff", phys_x, phys_y, phys_y, 0.0))
+                              struct.pack(">ddddi", phys_x, 0.0, phys_y, 0.0, LINEAR_BUFFER_MODE))
 
     def _commit_move(self, phys_x, phys_y, distance):
         self.last_phys_x, self.last_phys_y = phys_x, phys_y
@@ -350,15 +378,27 @@ class PLCInterface:
                 # 按无符号读，16#8001 这类码才和 TIA 显示一致
                 return struct.unpack_from(">H", db18, offset)[0]
 
+            mode_byte = db1[MODE_CTRL_BYTE]
+            linear_on = bool(mode_byte & (1 << MODE_LINEAR_BIT))
+            single_on = bool(mode_byte & (1 << MODE_SINGLE_BIT))
+            if linear_on and single_on:
+                motion_mode = "conflict"
+            elif linear_on:
+                motion_mode = "linear"
+            elif single_on:
+                motion_mode = "single"
+            else:
+                motion_mode = "none"
+
             return {
                 "x_en": bool(status & 0x04), "y_en": bool(status & 0x08),
-                "x_pos": struct.unpack_from(">f", db1, X_POS_OFFSET)[0],
-                "y_pos": struct.unpack_from(">f", db1, Y_POS_OFFSET)[0],
+                "x_pos": struct.unpack_from(">d", db1, X_POS_OFFSET)[0],
+                "y_pos": struct.unpack_from(">d", db1, Y_POS_OFFSET)[0],
                 "x_err": bool(comm & (1 << COMM_X_ERR_BIT)),
                 "y_err": bool(db18[COMM_Y_ERR_OFFSET] & (1 << COMM_Y_ERR_BIT)),
                 "x_errid": word(COMM_X_ERRID_OFFSET),
                 "y_errid": word(COMM_Y_ERRID_OFFSET),
-                # DB18.32 以后（运动指令 Error/ErrorId、ErrorDetail、RemainingDistance）1211C 程序还没写，恒为 0
+                # DB18.56 以后：XY 组 ErrorDetail / 网络 6 MC Error / RemainingDistance
                 "mc_error": bool(db18[COMM_MC_ERR_OFFSET] & (1 << COMM_MC_ERR_BIT)),
                 "mc_errid": word(COMM_MC_ERRID_OFFSET),
                 "busy": bool(db1[MOTION_BUSY_BYTE] & 1),
@@ -369,9 +409,10 @@ class PLCInterface:
                 "comm_lost_latch": bool(group & (1 << GROUP_COMM_LOST_LATCH_BIT)),
                 "kinematics_error": word(COMM_KIN_ERROR_OFFSET),
                 "kin_reaction": struct.unpack_from(">i", db18, COMM_KIN_REACTION_OFFSET)[0],
-                # PLC 已处理到的序号（DB1.94），和本地序号一比就是"落后几条"
+                # PLC 已处理到的序号（DB1.146），和本地序号一比就是"落后几条"
                 "seq_ack": struct.unpack_from(">i", db1, COMM_SEQ_ACK_OFFSET)[0],
                 "mc_remaining": struct.unpack_from(">d", db18, COMM_MC_REMAINING_OFFSET)[0],
+                "motion_mode": motion_mode,
             }
         except Exception:
             self._connected = False

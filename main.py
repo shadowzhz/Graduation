@@ -10,9 +10,13 @@
 
 import argparse
 import math
+import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
+
+import cv2
 
 PROJECT_ROOT = Path(__file__).resolve().parent  # 找到 main.py 所在文件夹
 SIM_ROOT = PROJECT_ROOT / "sim_gui"              # 仿真代码（仅 --sim 子进程使用）
@@ -25,22 +29,42 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError, OSError):
         pass  # 被重定向到不支持 reconfigure 的对象：忽略
 
+from air_hockey.app.diagnostics import record_run
 from air_hockey.app.live import run_vision
 from air_hockey.control.limits import (
     DEFAULT_MOTION_MARGIN_MM, TRAVEL_X_MAX, TRAVEL_X_MIN, TRAVEL_Y_MAX, TRAVEL_Y_MIN,
 )
 
 
-def run_game(plc_ip=None, plc_rate=30.0):
+def run_game(plc_ip=None, plc_rate=30.0, diagnostics_dir=None, diagnostics_video=True):
     """启动仿真子进程，显式设置 cwd 避免相对路径资源加载报错。"""
     command = [sys.executable, str(SIM_ROOT / "game.py")]
     if plc_ip:
         command.extend(("--plc", plc_ip, "--plc-rate", str(plc_rate)))
-    raise SystemExit(subprocess.run(command, cwd=str(SIM_ROOT)).returncode)
+    if diagnostics_dir is None:
+        raise SystemExit(subprocess.run(command, cwd=str(SIM_ROOT)).returncode)
+    command.insert(1, "-u")
+    env = {**os.environ, "GRADUATION_DIAGNOSTICS_DIR": str(diagnostics_dir),
+           "GRADUATION_DIAGNOSTICS_VIDEO": "1" if diagnostics_video else "0"}
+    with subprocess.Popen(
+        command, cwd=str(SIM_ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace",
+    ) as process:
+        previous = None
+        if os.name == "posix":
+            previous = signal.signal(signal.SIGINT, lambda *_: process.send_signal(signal.SIGINT))
+        try:
+            for line in process.stdout:
+                print(line, end="", flush=True)
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGINT, previous)
+        raise SystemExit(process.wait())
 
 
 def build_parser():
     parser = argparse.ArgumentParser(description="空气冰壶项目入口")
+    is_jetson = Path("/etc/nv_tegra_release").is_file()
 
     # 模式开关：默认运行视觉模式；传入 --sim / --game 运行仿真游戏
     parser.add_argument("--sim", "--game", dest="sim", action="store_true", help="启动冰壶仿真游戏（默认运行实时视觉演示）")
@@ -52,9 +76,9 @@ def build_parser():
     parser.add_argument("--record", default=None, metavar="PATH", help="记录运行数据到 JSON 文件（CurlingState/PredictionState/timestamp/FPS）")
     parser.add_argument("--dry-run", action="store_true", help="完整回合影子运行：显示/记录请求目标，不发送 PLC 运动或现场轴命令")
     parser.add_argument("--plc", default=None, metavar="IP", help="连接已配置 DB1/DB18 的 S7-1200（1211C）；轴需现场主动使能")
-    parser.add_argument("--plc-rate", type=float, default=80.0, help="PLC 通信周期频率（Hz，默认 40）")
+    parser.add_argument("--plc-rate", type=float, default=80.0, help="PLC 通信周期频率（Hz，默认 %(default)g）")
     parser.add_argument("--mallet-speed", type=float, default=1000.0, metavar="UNITS_PER_SEC",
-                        help="球槌可达速度估计（球台单位/秒，默认 1000）。用来算提前量："
+                        help="球槌可达速度估计（球台单位/秒，默认 %(default)g）。用来算提前量："
                              "目标瞄冰壶再走 lead_time 之后的位置，而不是它现在的位置 —— "
                              "不然轴总是慢一拍、球走了才追到。设 0 关闭提前量。"
                              "这不是 PLC 轴速度设置，需要在现场实测后调准")
@@ -64,14 +88,23 @@ def build_parser():
                              f"机械行程 X {TRAVEL_X_MIN:g}..{TRAVEL_X_MAX:g} / Y {TRAVEL_Y_MIN:g}..{TRAVEL_Y_MAX:g}，"
                              "包络 = 行程内缩它，X/Y 另有固定附加余量。程序不另设软件行程保护")
     parser.add_argument("--preview-fps", type=float, default=20.0, help="预览刷新率上限")
+    parser.add_argument("--opencv-threads", type=int, default=2 if is_jetson else None,
+                        metavar="N", help="视觉 OpenCV 并行线程数（Jetson 默认 2，其他平台沿用 OpenCV 默认）")
     parser.add_argument("--camera-device", default=None, help="相机路径（如 /dev/video2）；不给则依次尝试 /dev/video*")
     parser.add_argument("--calibration", default="calibration/camera_calibration.npz", help="相机内参标定文件")
     parser.add_argument("--table-calibration", default="calibration/table_homography.npz", help="球台四点 Homography 标定文件")
     parser.add_argument("--disable-undistort", action="store_true", help="关闭相机畸变校正（必须同时 --disable-homography）")
     parser.add_argument("--disable-homography", action="store_true", help="关闭 Homography，回退到旧 ROI 线性映射（调试用）")
-    parser.add_argument("--roi", type=int, nargs=4, default=(4, 10, 1216, 710), metavar=("X", "Y", "W", "H"))
+    parser.add_argument("--roi", type=int, nargs=4, default=(35, 52, 1070, 610), metavar=("X", "Y", "W", "H"))
     parser.add_argument("--lower", type=int, nargs=3, default=(170, 100, 80), metavar=("C1", "C2", "C3"))
     parser.add_argument("--upper", type=int, nargs=3, default=(10, 255, 255), metavar=("C1", "C2", "C3"))
+    parser.add_argument("--diagnostics", action="store_true",
+                        help="自动保存运行日志、逐帧数据、性能汇总和项目窗口录像")
+    parser.add_argument("--no-diagnostics", dest="diagnostics", action="store_false",
+                        help="关闭本次自动记录")
+    parser.add_argument("--no-diagnostics-video", dest="diagnostics_video", action="store_false",
+                        help="保留自动数据记录，关闭窗口录像")
+    parser.set_defaults(diagnostics=is_jetson)
     return parser
 
 
@@ -81,6 +114,9 @@ def parse_args(argv=None):
 
     if args.sim and args.dry_run:
         parser.error("--dry-run 只适用于实时视觉回合；仿真不接受该安全开关")
+
+    if args.opencv_threads is not None and args.opencv_threads < 1:
+        parser.error("--opencv-threads 必须为正整数")
 
     if args.plc and (not math.isfinite(args.plc_rate) or args.plc_rate <= 0.0):
         parser.error("--plc-rate 必须为有限正数")
@@ -103,12 +139,24 @@ def parse_args(argv=None):
     return args
 
 
+def _run(args):
+    if args.sim:
+        run_game(args.plc, args.plc_rate, getattr(args, "diagnostics_dir", None),
+                 args.diagnostics_video)
+    else:
+        if args.opencv_threads is not None:
+            cv2.setNumThreads(args.opencv_threads)
+        print(f"OpenCV 并行线程数：{cv2.getNumThreads()}")
+        run_vision(args)
+
+
 def main(argv=None):
     args = parse_args(argv)
-    if args.sim:
-        run_game(args.plc, args.plc_rate)
+    if args.diagnostics:
+        with record_run(args, PROJECT_ROOT):
+            _run(args)
     else:
-        run_vision(args)
+        _run(args)
 
 
 if __name__ == "__main__":

@@ -101,7 +101,7 @@ def test_default_detector_finds_red_puck_on_both_hue_ends():
         red = cv2.cvtColor(
             np.array([[[hue, saturation, value]]], dtype=np.uint8), cv2.COLOR_HSV2BGR
         )[0, 0]
-        cv2.circle(image, (715, 200), 35, tuple(int(channel) for channel in red), -1)
+        cv2.circle(image, (715, 200), 30, tuple(int(channel) for channel in red), -1)
         detection = runtime.detector.detect(Frame(image))
 
         assert (detection is not None) is expected
@@ -117,8 +117,8 @@ def test_default_detector_finds_red_puck_on_both_hue_ends():
     cv2.line(line_only, (540, 0), (540, 650), color, 7)
     assert runtime.detector.detect(Frame(line_only)) is None
 
-    cv2.line(image, (540, 140), (540, 190), color, 7)
-    cv2.circle(image, (580, 190), 39, color, -1)
+    cv2.line(image, (551, 175), (551, 205), color, 5)
+    cv2.circle(image, (580, 190), 29, color, -1)
     detection = runtime.detector.detect(Frame(image))
 
     assert detection is not None
@@ -902,12 +902,15 @@ def test_adaptive_roi_boundary_and_edge_cases():
 
 def test_default_detector_rejects_mallet_sized_red_blob():
     runtime = VisionRuntime(table_calibration_file=None, disable_undistort=True)
-    image = np.zeros((720, 1280, 3), dtype=np.uint8)
-    cv2.circle(image, (400, 300), 70, (0, 0, 255), -1)      # 球槌尺寸（约 2.2 倍冰壶）
-    assert runtime.detector.detect(Frame(image)) is None
-    cv2.circle(image, (900, 300), 31, (0, 0, 255), -1)      # 现场冰壶尺寸
-    detection = runtime.detector.detect(Frame(image))
-    assert detection is not None and abs(detection.center_x - 900) < 1.0
+    for mallet_radius in (36, 45, 70):      # 人方手槌尺寸范围
+        image = np.zeros((720, 1280, 3), dtype=np.uint8)
+        cv2.circle(image, (400, 300), mallet_radius, (0, 0, 255), -1)
+        assert runtime.detector.detect(Frame(image)) is None
+    for puck_radius in (29, 32):            # 现场冰壶尺寸范围
+        image = np.zeros((720, 1280, 3), dtype=np.uint8)
+        cv2.circle(image, (900, 300), puck_radius, (0, 0, 255), -1)
+        detection = runtime.detector.detect(Frame(image))
+        assert detection is not None and abs(detection.center_x - 900) < 1.0
 
 
 def test_prediction_failure_does_not_kill_runtime_and_ai_still_defends():
@@ -939,7 +942,7 @@ def test_pending_far_detection_does_not_rewind_kalman():
     for i in range(8):
         process(1.0 + i * 0.01, (300 + 20 * i, 200 + 20 * i))
     missed = process(1.08)
-    pending = process(1.09, (1100, 650))
+    pending = process(1.09, (1020, 580))
     assert pending.detection is not None and pending.track.track_id == missed.track.track_id
     assert pending.curling_state.timestamp == 1.09
     moved = (pending.curling_state.x - missed.curling_state.x, pending.curling_state.y - missed.curling_state.y)

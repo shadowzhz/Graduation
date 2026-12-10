@@ -128,11 +128,11 @@ python3 main.py
 # 4. 启动虚拟仿真对战游戏（无摄像头纯软件算法验证）
 python3 main.py --sim
 
-# 5. 纯算法性能基准测试（Headless 模式）
+# 5. 无窗口的相机采集与视觉处理基准
 python3 main.py --headless --benchmark-seconds 30 --perf-json benchmark.json
 
 # 6. 联动西门子 S7-1200 实机对弈
-python3 -u main.py --camera-device /dev/video2 --plc 192.168.0.64 --record play.json
+python3 -u main.py --plc 192.168.0.64 --record play.json
 ```
 
 ### 2. 实机现场调试辅助工具
@@ -141,8 +141,8 @@ python3 -u main.py --camera-device /dev/video2 --plc 192.168.0.64 --record play.
 # 不开相机的人工五点对齐与电机行程测试
 python3 air_hockey/tools/probe_rally_points.py --plc 192.168.0.64
 
-# 预演模式（只做视觉识别与控制意图解算，不下发运动，安全验证）
-python3 -u main.py --camera-device /dev/video2 --plc 192.168.0.64 --dry-run --record shadow.json
+# 预演模式（保留 PLC 状态通信，记录控制目标，不下发运动指令）
+python3 -u main.py --plc 192.168.0.64 --dry-run --record shadow.json
 
 # 无摄像头运动仿真与控制评估
 python3 air_hockey/simulation/run_simulation.py
@@ -154,9 +154,28 @@ python3 tests/run_tests.py
 
 ### 3. Jetson 部署与硬件解码
 
-在 Jetson 上拉取仓库，沿用设备已有的 Python、NumPy、OpenCV 和 GStreamer。运行入口会导入 Tkinter，缺少时可安装 `python3-tk`。连接 PLC 时沿用设备上已验证的 `python-snap7` 环境。仓库包含两份默认标定文件。若现场相机位置或球台变了，使用对应现场的标定文件。
+现场 Xavier NX 使用 L4T R35.6.5、系统 Python 3.8.10、NumPy 1.17.4、OpenCV 4.5.4、GStreamer 1.16.3 和 PyGObject 3.36.0。图形界面依赖 Tkinter，PLC 通信使用已验证的 `python-snap7` 1.3。
 
-相机解码会在检测到 NVIDIA 的 `nvv4l2decoder` 和 `nvvidconv` 插件时自动走硬件路径，无需额外编译原生扩展，直接通过 `python3 main.py` 即可运行。
+在已配置的现场 Jetson 上，可从 SSH 运行以下命令。启动器会选中工业 USB 相机，图形窗口显示在 Jetson 的桌面上。
+
+```bash
+~/.local/bin/graduation --sim
+~/.local/bin/graduation
+```
+
+新部署可在 Jetson 桌面终端直接运行 `python3 main.py`。有多台相机时，建议用 `--camera-device` 指定 `/dev/v4l/by-id/` 下对应的采集设备。检测到 `nvv4l2decoder` 和 `nvvidconv` 时，GStreamer 会使用 NVIDIA 硬解。相机位置或球台几何有变化时，应重新标定。
+
+现场 45 秒无窗口测试平均采集 182 FPS、处理 132 FPS。200 FPS 是相机的协商规格，性能报告中的采集和处理速率均来自实测。详情见 [Jetson 现场部署复核](docs/Jetson系统.md#2026-12-09-现场部署复核)。
+
+Jetson 上视觉模式默认使用 2 个 OpenCV 并行线程。现场开启预览和自动录制、未连接 PLC 的四次短测中，2 线程实际处理 122–123 FPS，6 线程处理 113–117 FPS。可用 `--opencv-threads N` 临时覆盖。实际线程数会写入终端日志。
+
+### 4. 自动保存诊断数据
+
+用 `python3 main.py --diagnostics` 启动项目，每次运行会在 `runs/diagnostics/` 新建一个目录。视觉模式保存终端日志、逐帧数据、PLC 反馈（连接时）和性能统计。加 `--sim` 时改为记录仿真状态。正常结束后，`summary.json` 汇总帧率、跳帧和 PLC 事件。
+
+视觉窗口模式会录制带识别标注的相机预览。仿真在 X11 下通过 GStreamer 录制项目窗口。用 `--no-diagnostics-video` 只保存数据，用 `--headless` 跑无窗口测试。在 Jetson 上，通过 `python3 main.py` 或已配置的 `~/.local/bin/graduation` 启动时，默认开启自动记录。用 `--no-diagnostics` 临时停用。
+
+日志和帧数据使用主机单调时间。`preview-timestamps.jsonl` 把相机预览视频中的帧对齐到视觉记录。`screen-start.json` 保存仿真录像进程的启动时间，可用来近似对齐录像与日志。
 
 ---
 

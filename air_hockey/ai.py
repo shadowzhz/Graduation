@@ -211,14 +211,28 @@ class AirHockeyAI:
                 abs(state.ai_x - aim_x) <= align_limit
                 and abs(state.ai_x - state.stone.x) <= contact
             )
+            fast_incoming = (
+                self.mallet_speed is not None
+                and state.stone.vy < FAST_SHOT_ENTER_VY
+            )
             if (
                 not self._attack_aligned
-                and stone_speed <= SLOW_ATTACK_SPEED
-                and (state.stone.vy < -core.STONE_STOP_SPEED or state.stone.y - state.ai_y <= contact)
+                and (
+                    fast_incoming
+                    or (
+                        stone_speed <= SLOW_ATTACK_SPEED
+                        and (state.stone.vy < -core.STONE_STOP_SPEED or state.stone.y - state.ai_y <= contact)
+                    )
+                )
             ):
                 self._striking = False
-                hold_y = (state.ai_y if state.stone.vy < -core.STONE_STOP_SPEED
-                          else min(state.ai_y, state.stone.y - contact))
+                if state.stone.vy < -core.STONE_STOP_SPEED:
+                    # X 未对齐前稳住 Y，避免快球速度噪声让 Y 前后抖动；在防守线附近直接锁回 ai_home_y
+                    hold_y = (state.ai_home_y
+                              if abs(state.ai_y - state.ai_home_y) <= 8.0
+                              else state.ai_y)
+                else:
+                    hold_y = min(state.ai_y, state.stone.y - contact)
                 return AIDecision(
                     aim_x,
                     clamp(hold_y, safe_top, safe_bottom),

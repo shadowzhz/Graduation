@@ -503,3 +503,16 @@ def test_independent_xy_axes_never_cross_slow_ball_before_x_alignment():
             contacted = True
             break
     assert contacted, "独立 X/Y 轴在对齐后未能完成纵向击球接触"
+
+
+def test_fast_incoming_unaligned_x_holds_defense_y_without_jitter():
+    """实机快球进入半场但 X 尚未对齐时，即使 vy 观测剧烈抖动，target_y 也保持稳定在防守线。"""
+    bounds = PLCLink("offline").reachable_bounds
+    ai = AirHockeyAI(mallet_speed=1000.0, recovery_bounds=bounds)
+    home = ai_home_y()
+    for py, vy in ((357.0, -782.0), (345.0, -1212.0), (309.0, -1470.0), (274.0, -1246.0), (251.0, -771.0)):
+        state = replace(_live_state(62.0, py, 20.0, vy), ai_x=210.0, ai_y=home + 2.0)
+        dec = ai.choose_target(state)
+        assert dec.target_y == home, f"vy={vy} 时 target_y 不应抖动: {dec}"
+        assert dec.target_x < 180.0
+

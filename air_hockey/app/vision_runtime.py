@@ -32,6 +32,9 @@ REALTIME_MANEUVER_GATE = 20.0
 # 红色球槌半径约为冰壶的 2.2 倍（~70px），面积约 5 倍，超过的红色块一律不算冰壶。
 # 用面积而不是外接圆半径：冰壶贴着红色场地线时外接圆会被线拉大，面积基本不变。
 MAX_PUCK_AREA_PX = math.pi * 50.0 ** 2
+# 实测冰球半径 28.1~29.2 px（历史记录 30.7~33.3 px），而人方红色手槌为 35~48.9 px，
+# 仅靠面积上限 pi * 50^2 会漏放手槌，因此对 StoneDetector 增加硬半径上限。
+MAX_PUCK_RADIUS_PX = 34.0
 # 已有轨迹时，远处出现的新目标要连续命中这么多次才接管轨迹；
 # 没有轨迹时首次检测仍立即响应。防止一帧误检（球槌、红色标记）把机器拉走。
 TRACK_REPLACEMENT_HITS = 2
@@ -122,7 +125,7 @@ class VisionRuntime:
 
     def __init__(
         self,
-        table_roi: tuple[int, int, int, int] = (4, 10, 1216, 710),
+        table_roi: tuple[int, int, int, int] = (35, 52, 1070, 610),
         lower: tuple[int, int, int] = (170, 100, 80),
         upper: tuple[int, int, int] = (10, 255, 255),
         calibration_file: str = "calibration/camera_calibration.npz",
@@ -145,6 +148,7 @@ class VisionRuntime:
             upper=tuple(upper),
             min_area=500.0,
             min_radius=25.0,
+            max_radius=MAX_PUCK_RADIUS_PX,
             max_area=MAX_PUCK_AREA_PX,
             # ponytail: rink-line overlaps reach 0.578; lower values risk matching red markings.
             min_circularity=0.55,

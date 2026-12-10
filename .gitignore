@@ -3,17 +3,25 @@ __pycache__/
 *.py[cod]
 
 # Virtual environments and test tooling caches
-.venv/
+.venv
 venv/
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
 
 # 现场运行产物（日志、记录、截图）
 runs/
 
 # IDE 与编辑器配置
 .vscode/
+.zed/
 .commandcode/
+pyrightconfig.json
+ruff.toml
+
+# 个人文档与临时锁文件
+*.docx
+.~*.docx
 
 # PyInstaller 构建产物（体积大，不入库）
 build/
