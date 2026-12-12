@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from collections import deque
 
 MATCH_MM = 5.0              # 轴离指令点多近算"到了这个指令点"
@@ -46,6 +47,7 @@ class LatencyProbe:
     def __init__(self, period):
         self.period = float(period)
         self._lock = threading.Lock()
+        self._delivery = deque(maxlen=31)
         self._history = deque()        # (t, x, y) 已下发的指令点
         self._pending_seq = deque()    # (seq, t) 等待 PLC 确认的序号
         self._last_actual = None       # (t, x, y)
@@ -53,6 +55,13 @@ class LatencyProbe:
         self._start = None             # (t, x, y) 起步计时：下发时刻与当时轴位置
         self._actual_speed = 0.0
         self._reset_window()
+
+    def delivery_seconds(self):
+        """目标发布到写完序号的近期中位数。没有新样本时按半周期估算。"""
+        with self._lock:
+            if not self._delivery or time.perf_counter() - self._delivery[-1][0] > HISTORY_SECONDS:
+                return self.period / 2
+            return _percentile([delay for _, delay in self._delivery], 0.5)
 
     def _reset_window(self):
         self._w = {key: [] for key in _KEYS}
@@ -68,6 +77,11 @@ class LatencyProbe:
             w["send_ms"].append(send_ms)
             if target_age_s is not None and target_age_s >= 0.0:
                 w["target_age_ms"].append(target_age_s * 1000.0)
+                delay = target_age_s + send_ms / 1000.0
+                if math.isfinite(delay) and delay >= 0:
+                    while self._delivery and now - self._delivery[0][0] > HISTORY_SECONDS:
+                        self._delivery.popleft()
+                    self._delivery.append((now, delay))
             if self._last_cmd is not None:
                 t0, x0, y0 = self._last_cmd
                 step = math.hypot(x - x0, y - y0)

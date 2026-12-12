@@ -31,6 +31,8 @@ for _stream in (sys.stdout, sys.stderr):
 
 from air_hockey.app.diagnostics import record_run
 from air_hockey.app.live import run_vision
+from air_hockey.control.protocol import PLC_HELP
+from air_hockey.control.link import DEFAULT_PERIOD
 from air_hockey.control.limits import (
     DEFAULT_MOTION_MARGIN_MM, TRAVEL_X_MAX, TRAVEL_X_MIN, TRAVEL_Y_MAX, TRAVEL_Y_MIN,
 )
@@ -74,9 +76,13 @@ def build_parser():
     parser.add_argument("--benchmark-seconds", type=float, default=0.0, metavar="SEC", help="headless 模式自动停止时间；默认持续运行")
     parser.add_argument("--perf-json", default=None, metavar="PATH", help="退出时保存最近 4096 样本的阶段耗时分布")
     parser.add_argument("--record", default=None, metavar="PATH", help="记录运行数据到 JSON 文件（CurlingState/PredictionState/timestamp/FPS）")
-    parser.add_argument("--dry-run", action="store_true", help="完整回合影子运行：显示/记录请求目标，不发送 PLC 运动或现场轴命令")
-    parser.add_argument("--plc", default=None, metavar="IP", help="连接已配置 DB1/DB18 的 S7-1200（1211C）；轴需现场主动使能")
-    parser.add_argument("--plc-rate", type=float, default=80.0, help="PLC 通信周期频率（Hz，默认 %(default)g）")
+    parser.add_argument("--dry-run", action="store_true", help="视觉预演，不下发目标。连接 PLC 时仍写心跳，退出时尝试撤销使能")
+    parser.add_argument("--plc", default=None, metavar="IP", help=PLC_HELP)
+    parser.add_argument("--plc-rate", type=float, default=1.0 / DEFAULT_PERIOD, help="PLC 通信周期频率（Hz，默认 %(default)g）")
+    parser.add_argument("--extra-delay-ms", type=float, default=0.0,
+                        help="额外补偿曝光到读帧、写完指令到轴响应的合计延迟（毫秒，默认 0）")
+    parser.add_argument("--no-delay-compensation", action="store_true",
+                        help="关闭延迟补偿，保留球槌移动提前量")
     parser.add_argument("--mallet-speed", type=float, default=1000.0, metavar="UNITS_PER_SEC",
                         help="球槌可达速度估计（球台单位/秒，默认 %(default)g）。用来算提前量："
                              "目标瞄冰壶再走 lead_time 之后的位置，而不是它现在的位置 —— "
@@ -111,6 +117,13 @@ def build_parser():
 def parse_args(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if not 0 <= args.extra_delay_ms <= 100:
+        parser.error("--extra-delay-ms 必须在 0 到 100 之间")
+    if args.extra_delay_ms and args.no_delay_compensation:
+        parser.error("关闭延迟补偿时不能设置额外延迟")
+    if args.sim and (args.extra_delay_ms or args.no_delay_compensation):
+        parser.error("延迟补偿参数仅适用于视觉模式")
 
     if args.sim and args.dry_run:
         parser.error("--dry-run 只适用于实时视觉回合；仿真不接受该安全开关")

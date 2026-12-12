@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from air_hockey import core_config as core
 from air_hockey.app.rally import ARRIVAL_TOLERANCE, READY_POSITION
 from air_hockey.control import PLCLink, PlcControlAdapter
+from air_hockey.control.protocol import PLC_PROFILE
 from air_hockey.control.link import DEFAULT_PERIOD, TARGET_MAX_AGE
 
 
@@ -38,7 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--plc", metavar="IP", help="PLC address for explicit live field testing")
+    mode.add_argument("--plc", metavar="IP", help=f"{PLC_PROFILE} IP，现场走点会控制实机")
     mode.add_argument(
         "--dry-run", action="store_true",
         help="print validated table/physical point mappings and exit; no network or motion",

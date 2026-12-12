@@ -11,7 +11,7 @@
 | 网络 | `wlan0` 用于 SSH。Wi-Fi 地址由 DHCP 分配，可在 Jetson 上用 `ip -4 addr show wlan0` 查询。`eth0` 用于连接现场 PLC |
 | 相机 | USB 工业相机经 GStreamer 和 NVIDIA 硬件解码，协商 1280×720 MJPG、200 FPS。启动器按 `/dev/v4l/by-id/` 路径选设备 |
 | 图形启动 | `~/.local/bin/graduation --sim` 打开仿真，`~/.local/bin/graduation` 打开相机预览。两者均已从 SSH 启动并在 Jetson 显示器上验证 |
-| 控制验证 | 现场 PLC 的 TCP 102 和 DB1/DB18 只读访问已验证。电机运动需在现场单独验收 |
+| 控制验证 | 当时仅验证 TCP 102 和旧布局的部分字段读取。项目22 的完整读写与运动仍需[现场核对](../HANDOFF.md) |
 
 纯相机采集测试运行 10 秒，平均 198 FPS。完整视觉流程在无窗口、未连接 PLC 的 45 秒测试中平均采集 182 FPS、处理 132 FPS，约 28% 的采集帧被跳过，视觉处理 p95 为 13.9 ms，CPU 峰值为 36.5°C。视觉处理耗时从主机收到帧后计量，曝光到机械动作的端到端延迟需另行实测。
 

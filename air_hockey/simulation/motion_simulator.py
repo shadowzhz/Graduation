@@ -148,9 +148,9 @@ class MotionSimulator:
 
     def true_trajectory(self) -> list[tuple[float, float]]:
         """返回采样轨迹；越过 Predictor 停止阈值或得分后保持位置。"""
-        return self._true_motion_trace()[0]
+        return self.true_motion_trace()[0]
 
-    def _true_motion_trace(
+    def true_motion_trace(
         self,
     ) -> tuple[list[tuple[float, float]], list[tuple[float, float]], tuple[float, float], tuple[str, ...]]:
         stone = StoneMotion(
@@ -240,7 +240,7 @@ class MotionSimulator:
         predict_step: Optional[int] = None,
     ) -> dict[str, SimulationResult]:
         """只生成一次真值和观测，再分别运行各状态估计模型。"""
-        true_trajectory, true_velocities, physical_endpoint, motion_events = self._true_motion_trace()
+        true_trajectory, true_velocities, physical_endpoint, motion_events = self.true_motion_trace()
         rng = random.Random(self.config.seed)
         observed_trajectory = self.observe(true_trajectory, rng)
         timestamps = [index * self.config.dt for index in range(len(observed_trajectory))]

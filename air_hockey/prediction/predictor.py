@@ -37,6 +37,7 @@ class TrajectoryPredictor:
         point_interval: float | None = None,
         max_simulation_steps: int | None = None,
         stop_speed: float | None = None,
+        lead_horizon: float = 0.0,
     ):
         for name, value in (("substep", substep), ("point_interval", point_interval)):
             if value is not None and (not math.isfinite(value) or value <= 0.0):
@@ -49,6 +50,9 @@ class TrajectoryPredictor:
             or max_simulation_steps <= 0
         ):
             raise ValueError("max_simulation_steps must be a positive integer")
+        if not math.isfinite(lead_horizon) or lead_horizon < 0:
+            raise ValueError("lead_horizon must be finite and non-negative")
+        self.lead_horizon = lead_horizon
         self._substep = substep
         self._point_interval = point_interval
         self._max_simulation_steps = max_simulation_steps
@@ -95,12 +99,15 @@ class TrajectoryPredictor:
             return PredictionState([origin], origin, 0.0, source_state)
 
         trajectory: list[tuple[float, float]] = [origin]
+        lead_samples = []
         sample_elapsed = 0.0
         duration = 0.0
 
         for _ in range(max_simulation_steps):
             duration += substep
             bounced_this_step = motion.step(substep)
+            if duration <= self.lead_horizon + 1e-9:
+                lead_samples.append((duration, motion.x, motion.y))
 
             if goal_scorer(motion):
                 trajectory.append((motion.x, motion.y))
@@ -130,7 +137,7 @@ class TrajectoryPredictor:
         else:
             raise RuntimeError(f"prediction exceeded max_simulation_steps={max_simulation_steps} before reaching a terminal state")
 
-        return PredictionState(trajectory, (motion.x, motion.y), duration, source_state)
+        return PredictionState(trajectory, (motion.x, motion.y), duration, source_state, lead_samples)
 
     @staticmethod
     def _normalize_stone(stone_or_x: Any, y: float | None = None, vx: float | None = None, vy: float | None = None) -> StoneMotion:

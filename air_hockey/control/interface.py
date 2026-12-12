@@ -30,7 +30,7 @@ from .protocol import (
     X_POS_OFFSET, Y_POS_OFFSET,
 )
 
-DEAD_ZONE_MM = 3.0
+DEAD_ZONE_MM = 1.5
 MAX_IDLE_RESENDS = 2
 
 # 轴忙或未确认时，小于 DEAD_ZONE_MM 的终点变化跳过，>= DEAD_ZONE_MM 立即下发（不再保留旧 10mm 门槛）。
@@ -201,7 +201,7 @@ class PLCInterface:
     def home_axis(self, axis):
         """单轴回零（脉冲 DB1.1.0 / 1.1）。
 
-        项目22 FC1 网络 3 的 MC_HOME 为 Mode=3（主动回原点，使用参考点开关）：
+        项目22 预期 FC1 网络 3 的 MC_Home 为 Mode=3，Python 只写触发位。
         触发后轴会实际移动寻找参考点开关，上机前务必确认参考点开关与方向安全。
         """
         return self._write_command_bit(HOMING_BYTE, AXIS_HOME_BITS.get(axis))
@@ -277,7 +277,7 @@ class PLCInterface:
             and self.actual_seq_ack not in (None, 0)
             and self.actual_seq_ack != self.sequence
         )
-        # 执行中或上一条指令序号尚未被 PLC 确认时，仅去重相同 LREAL 终点，避免同点重复触发作业。
+        # 执行中或上一条指令序号尚未被 PLC 确认时，先去重相同 LREAL 终点，下方再检查死区，避免同点重复触发作业。
         if (self.actual_busy or unacked_in_flight) and same_lreal_endpoint:
             self.last_send_state = "pending"
             return None

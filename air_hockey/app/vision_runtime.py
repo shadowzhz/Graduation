@@ -164,7 +164,11 @@ class VisionRuntime:
         # 等机动检测触发才改向，期间 AI 目标乱跳 100~280 单位、被排进 PLC 队列，球槌被拉偏。
         # 前提是球台标定的墙位置准确；标定错时模型碰不到真墙，弹墙仍靠机动检测。
         self.kalman = kalman or KalmanFilter(maneuver_gate=REALTIME_MANEUVER_GATE, motion_model="collision_aware")
-        self.predictor = predictor or TrajectoryPredictor()
+        self.predictor = predictor or TrajectoryPredictor(
+            lead_horizon=AirHockeyAI.MAX_LEAD_TIME if mallet_speed else 0.0)
+        self.delivery_seconds = None  # LiveSession 注入，离线回放不使用主机当前时间
+        self.extra_delay = 0.0
+        self.last_control_delay = 0.0
         # mallet_speed 给了才会做"提前量"（球槌响应延迟补偿）
         self.ai = ai or AirHockeyAI(predictor=self.predictor, mallet_speed=mallet_speed)
         # Real hardware follows each observation without simulation reaction or aim noise.
@@ -237,6 +241,7 @@ class VisionRuntime:
         self.last_detect_ms = None
         self.last_predict_ms = None
         self.last_ai_ms = None
+        self.last_control_delay = 0.0
         self.frame_index += 1
 
         geometry = self.camera_geometry
@@ -317,7 +322,12 @@ class VisionRuntime:
             if self.profile:
                 self.last_predict_ms = (time.perf_counter() - predict_start) * 1000
 
+            if self.delivery_seconds is not None:
+                age = time.perf_counter() - frame.timestamp
+                if 0 <= age <= core.MAX_FRAME_GAP:
+                    self.last_control_delay = min(0.100, age + self.delivery_seconds() + self.extra_delay)
             state = GameState(
+                control_delay=self.last_control_delay,
                 ai_x=self.ai_current_pos[0],
                 ai_y=self.ai_current_pos[1],
                 ai_home_y=self.ai_home_y,

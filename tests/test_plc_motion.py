@@ -1,4 +1,4 @@
-"""S7-1500T（CPU 1511T-1 PN，项目22）双单轴绝对定位目标与断故障互锁的全内存传输测试；不触达实机。"""
+"""S7-1500T（CPU 1511T-1 PN，项目22）双单轴定位、直线插补切换与故障互锁的全内存传输测试；不触达实机。"""
 
 import struct
 import time
@@ -278,7 +278,7 @@ def test_atomic_trigger_preserves_deadzone_and_clipping():
     client = MemoryPLC()
     try:
         assert client.connect()
-        for x, sent in ((0.0, True), (2.0, False), (8.0, True), (25.0, True)):
+        for x, sent in ((0.0, True), (1.0, False), (2.0, True), (8.0, True), (25.0, True)):
             game = client.physical_to_game(x, 0.0)
             before = len(client.transport.moves)
             assert client.send_linear_move(*game)
@@ -1165,9 +1165,9 @@ def test_pending_arm_target_cannot_cross_authorization_generation():
 
 @memory_binding()
 def test_busy_sub_10mm_corrections_send_but_same_real_endpoint_does_not():
-    """运动中 >= 3mm 小修正可下发；< 3mm 微步与相同 PLC REAL 目标不反复启动作业。"""
+    """运动中 >= 1.5mm 小修正可下发；< 1.5mm 微步与相同 PLC LREAL 目标不反复启动作业。"""
     for axis in ('x', 'y'):
-        for delta in (0.01, 0.1, 1.0, 2.9):
+        for delta in (0.01, 0.1, 1.0, 1.4):
             client = MemoryPLC()
             assert client.connect()
             try:
@@ -1183,7 +1183,7 @@ def test_busy_sub_10mm_corrections_send_but_same_real_endpoint_does_not():
             finally:
                 client.disconnect()
 
-        # 未确认窗口（busy=False 但 seq_ack 未追上）同样阻止 < 3mm 微步抖动
+        # 未确认窗口（busy=False 但 seq_ack 未追上）同样阻止 < 1.5mm 微步抖动
         client = MemoryPLC()
         assert client.connect()
         try:
@@ -1214,7 +1214,7 @@ def test_busy_sub_10mm_corrections_send_but_same_real_endpoint_does_not():
                 assert len(client.transport.moves) == 2, (axis, delta)
                 assert client.send_linear_move(*target)
                 assert len(client.transport.moves) == 2
-                # 小于REAL分辨率的数值噪声不能制造新作业。
+                # 远小于死区的浮点噪声不能制造新作业。
                 same_real = client.physical_to_game(client.last_phys_x + 1e-10,
                                                     client.last_phys_y + 1e-10)
                 assert client.send_linear_move(*same_real)
@@ -1289,3 +1289,31 @@ def test_axis_error_id_change_after_revocation_is_logged_once():
         assert link.drain_messages() == []
     finally:
         assert link.stop(timeout=2.0)
+
+
+@memory_binding()
+def test_project22_wire_layout_and_feedback():
+    """独立按项目22 的字节布局核对收发，避免模拟端与实现共用错误偏移。"""
+    client = MemoryPLC()
+    assert client.connect()
+    try:
+        db1, db18 = client.transport.db[1], client.transport.db[18]
+        with patch.object(client, "_read_db_blocks", wraps=client._read_db_blocks) as read:
+            struct.pack_into(">dd", db1, 2, 12.5, -7.25)
+            db1[190] = 0x04
+            struct.pack_into(">d", db18, 70, 13.5)
+            status = client.read_status_and_position()
+            read.assert_called_once_with(((1, 0, 191), (18, 0, 96)))
+        assert (status["x_pos"], status["y_pos"]) == (12.5, -7.25)
+        assert status["motion_mode"] == "single" and status["mc_remaining"] == 13.5
+        assert client.set_motion_mode("linear") and db1[190] == 0x02
+        assert client.send_linear_move(350, 250)
+        x, y = client.game_to_physical(350, 250)
+        assert client.transport.operations[-2:] == [
+            ("payload", 1, 20, struct.pack(">ddddi", x, 0.0, y, 0.0, 5)),
+            ("sequence", 1, 142, struct.pack(">i", client.sequence)),
+        ]
+        struct.pack_into(">i", db1, 146, 12345)
+        assert client.read_status_and_position()["seq_ack"] == 12345
+    finally:
+        client.disconnect()

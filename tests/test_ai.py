@@ -516,3 +516,21 @@ def test_fast_incoming_unaligned_x_holds_defense_y_without_jitter():
         assert dec.target_y == home, f"vy={vy} 时 target_y 不应抖动: {dec}"
         assert dec.target_x < 180.0
 
+
+def test_medium_diagonal_incoming_holds_y_until_x_aligned():
+    """单轴实机面对中速斜向来球（speed > SLOW_ATTACK_SPEED 且 vy > FAST_SHOT_ENTER_VY），X 未对齐前必须先锁住 Y。"""
+    bounds = PLCLink("offline").reachable_bounds
+    ai = AirHockeyAI(mallet_speed=1000.0, recovery_bounds=bounds)
+    home = ai_home_y()
+    # vx=140, vy=-70 => speed=156.5 (>120) 且 vy=-70 (>-87)，原先落入两档之间的空隙
+    unaligned = replace(_live_state(380.0, 360.0, 140.0, -70.0), ai_x=220.0, ai_y=home)
+    dec_wait = ai.choose_target(unaligned)
+    assert dec_wait.target_y == home, f"X 未对齐时 Y 不应提前前冲: {dec_wait}"
+    assert dec_wait.target_x > 380.0
+
+    # X 对齐到 ATTACK_ALIGN_ENTER 以内后，才放行 Y 前冲迎击
+    aligned = replace(unaligned, ai_x=dec_wait.target_x)
+    dec_go = ai.choose_target(aligned)
+    assert dec_go.target_y > home + 50.0, f"X 已对齐后 Y 应前冲迎击: {dec_go}"
+
+

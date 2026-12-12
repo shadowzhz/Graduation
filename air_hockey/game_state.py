@@ -136,3 +136,4 @@ class GameState:
     stalled_stone_phase: str
     reaction_timer: float
     difficulty: Any
+    control_delay: float = 0.0  # 源帧到预计执行的秒数，不含球槌行程

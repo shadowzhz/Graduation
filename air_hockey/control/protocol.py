@@ -24,6 +24,10 @@ except ImportError as exc:
 
 HAS_SNAP7 = snap7 is not None
 
+# 入口和界面共享此标识。它描述 Python 预期的布局，不代表已识别在线 CPU。
+PLC_PROFILE = "S7-1500T（CPU 1511T-1 PN，项目22）"
+PLC_HELP = f"连接 {PLC_PROFILE}，需匹配 DB1/DB18 布局，轴需人工使能"
+
 DB_MOTION = 1
 DB_COMM = 18
 # 两个 DB 都是 Standard（非优化）布局，偏移按 TIA 排布规则从 项目22 XML（数据块.xml / 通讯块.xml）精确算出：
@@ -32,7 +36,7 @@ DB_COMM = 18
 #
 # DB1（数据块）
 #   0.0~0.7  X轴绝对Done X轴绝对Busy Y轴绝对Done Y轴绝对Busy X复位 Y复位 X启动 Y启动
-#   1.0~1.5  X回原点 Y回原点 X使能Ststus Y使能Ststus X回原点完成 Y回原点完成
+#   1.0~1.5  X回原点 Y回原点 X使能反馈 Y使能反馈 X回原点完成 Y回原点完成
 #   2.0 / 10.0  X/Y轴实时位置 LReal（8 字节）
 #   18.0 XY轴直线busy（FC1 网络 8：按当前模式汇总直线插补或双单轴 Busy）
 #   20.0 XY轴直线绝对 Array[1..4] of LReal（32 字节；X=[1]@20，Y=[3]@36）

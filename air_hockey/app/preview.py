@@ -175,8 +175,8 @@ class VisionWindow:
         """加上轴操作按钮和快捷键；轴命令由现场操作员主动触发，连接成功不自动使能。
 
         单轴按钮用于某个轴报故障 / 撞限位后只撤下那个轴，或单独回零 / 复位；
-        单轴使能不会让程序开始追球（运动需要 X、Y 同时使能）。
-        当前 MC_Home Mode=0：回零不移动，直接把当前位置设为原点，见 PLCInterface.home_axis。
+        单轴使能也会请求授权。两轴均已使能且反馈满足条件后可以开始追球。
+        项目22 预期 MC_Home Mode=3，回零可能移动轴，实际模式取决于现场 PLC。
         """
         self._plc = link
         both = self._group(self._bar, "双轴")
@@ -266,7 +266,7 @@ class VisionWindow:
     def _home_axis(self, axis):
         link = getattr(self, "_plc", None)
         if link is not None:
-            print(f"[PLC] {axis.upper()} 轴回零 —— MC_Home Mode=3 主动寻找参考点开关，注意安全")
+            print(f"[PLC] {axis.upper()} 轴回零请求，项目22 预期 Mode=3，轴可能移动")
             link.home_axis(axis)
 
     def _reset_axis(self, axis):
@@ -313,7 +313,7 @@ class VisionWindow:
             name, color = STATE_STYLE.get(rally.state.name, (rally.state.name, FG))
             reason = rally.reason
         if self.dry_run:
-            reason = f"DRY-RUN 只观察，不发运动 · {reason}"
+            reason = f"DRY-RUN 不下发运动目标 · {reason}"
         self._state.configure(text=name, fg=color)
         self._reason.configure(text=reason)
 

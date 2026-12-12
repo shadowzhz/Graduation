@@ -61,6 +61,7 @@ from air_hockey.physics import (
 )
 from air_hockey.game_state import GameState, StoneState, TrackingState
 from air_hockey.control import PLCLink
+from air_hockey.control.protocol import PLC_HELP
 from air_hockey.prediction import TrajectoryPredictor
 
 
@@ -497,7 +498,7 @@ class AirHockeyGame:
                 self.ai_vx = self.ai_vy = 0.0
             self.axis_status_text = (
                 f"X轴{'✓' if feedback.x_en else '✗'}  Y轴{'✓' if feedback.y_en else '✗'}"
-                f"{'  轴已就绪' if feedback.axes_ready else '  请按 E 使能 / H 回零'}"
+                f"{'  轴已就绪' if feedback.axes_ready else '  轴未就绪，请核对 PLC 状态'}"
                 f"{'  运动中' if feedback.busy else ''}"
             )
             if feedback.kinematics_error:
@@ -513,7 +514,7 @@ class AirHockeyGame:
             elif not self.plc.armed:
                 self.plc_warning = "⚠️ 实机未授权运动；请按 E 重新授权运动后手动开始"
             elif not feedback.axes_ready or not feedback.x_en or not feedback.y_en:
-                self.plc_warning = "⚠️ 轴未就绪；先按 E 使能，必要时按 H 回零"
+                self.plc_warning = "⚠️ 轴未就绪，请核对 PLC 状态。回零可能移动轴"
             else:
                 self.plc_warning = ""
 
@@ -843,8 +844,8 @@ class AirHockeyGame:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--plc", metavar="IP", help="连接 S7-1200 PLC，例如 192.168.0.1")
-    parser.add_argument("--plc-rate", type=float, default=30.0, help="PLC 通信周期频率（Hz，默认 30）")
+    parser.add_argument("--plc", metavar="IP", help=PLC_HELP)
+    parser.add_argument("--plc-rate", type=float, default=30.0, help="直接启动本脚本的 PLC 通信频率（Hz，默认 %(default)g）")
     args = parser.parse_args()
     if args.plc and (not math.isfinite(args.plc_rate) or args.plc_rate <= 0.0):
         parser.error("--plc-rate 必须为有限正数")

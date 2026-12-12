@@ -32,8 +32,8 @@ STRIKE_WINDOW_EXIT = 0.22       # 迎击时间迟滞退出阈值（秒），承�
 STRIKE_THROUGH = 80.0
 SLOW_ATTACK_SPEED = 120.0       # 慢球可控进攻速度上限（先完成 X 横向对齐，再沿 Y 纵向击球）
 FAST_STRIKE_SPEED = 240.0       # 迎击满冲量速度门槛（低速按比例衰减并限制过冲）
-ATTACK_ALIGN_ENTER = core.STONE_RADIUS
-ATTACK_ALIGN_EXIT = core.STONE_RADIUS + core.MALLET_RADIUS * 0.5
+ATTACK_ALIGN_ENTER = core.STONE_RADIUS * 0.75
+ATTACK_ALIGN_EXIT = core.STONE_RADIUS + core.MALLET_RADIUS * 0.35
 RETRIEVE_EXIT_SPEED = 25.0      # 死球回收退出速度门槛（覆盖 ±15 卡尔曼速度噪声，防阶段反复重置）
 RETRIEVE_SLIDING_VY = 18.0      # 身后球向底线滑行让道门槛（高于静止视觉噪声）
 ATTACK_HYSTERESIS = 17.0        # 进攻区空间迟滞（与 Rally MIDLINE_HYSTERESIS 保持一致，约 15.5mm）
@@ -204,21 +204,21 @@ class AirHockeyAI:
         # 冰壶在自己前方且进了攻击区才主动追；可控慢球先完成 X 对齐再纵向击球，快球直接协同拦截
         if stone_in_attack_zone and not stone_behind_ai:
             self._attacking = True
-            lead_x, lead_y = self._lead_target(state, state.stone.x, state.stone.y)
+            lead_x, lead_y = self._lead_target(state, prediction)
             aim_x = clamp(lead_x + error, safe_left, safe_right)
             align_limit = ATTACK_ALIGN_EXIT if self._attack_aligned else ATTACK_ALIGN_ENTER
             self._attack_aligned = (
                 abs(state.ai_x - aim_x) <= align_limit
                 and abs(state.ai_x - state.stone.x) <= contact
             )
-            fast_incoming = (
+            live_incoming = (
                 self.mallet_speed is not None
-                and state.stone.vy < FAST_SHOT_ENTER_VY
+                and state.stone.vy < -core.STONE_STOP_SPEED
             )
             if (
                 not self._attack_aligned
                 and (
-                    fast_incoming
+                    live_incoming
                     or (
                         stone_speed <= SLOW_ATTACK_SPEED
                         and (state.stone.vy < -core.STONE_STOP_SPEED or state.stone.y - state.ai_y <= contact)
@@ -227,7 +227,7 @@ class AirHockeyAI:
             ):
                 self._striking = False
                 if state.stone.vy < -core.STONE_STOP_SPEED:
-                    # X 未对齐前稳住 Y，避免快球速度噪声让 Y 前后抖动；在防守线附近直接锁回 ai_home_y
+                    # X 未对齐前稳住 Y（单轴模式下防止 Y 独立全速前冲造成侧擦偏球），在防守线附近锁回 ai_home_y
                     hold_y = (state.ai_home_y
                               if abs(state.ai_y - state.ai_home_y) <= 8.0
                               else state.ai_y)
@@ -258,7 +258,7 @@ class AirHockeyAI:
             target_x = clamp(self._blend_with_center(predicted_x, difficulty) + error, safe_left, safe_right)
         elif difficulty.attack_line >= core.RINK_CENTER_Y:
             # 实时首帧速度尚未知，先按当前位置对齐防守；仿真难度不变。
-            lead_x, _lead_y = self._lead_target(state, state.stone.x, state.stone.y)
+            lead_x, _lead_y = self._lead_target(state, prediction)
             target_x = clamp(lead_x + error, safe_left, safe_right)
         else:
             target_x = clamp(core.RINK_CENTER_X + error * 0.35, safe_left, safe_right)
@@ -309,7 +309,7 @@ class AirHockeyAI:
             (state.ai_x - state.stone.x) * vx + (state.ai_y - state.stone.y) * vy > 0.0
         )
         on_path = abs(dx * vy - dy * vx) / speed <= contact
-        time_to_contact = gap / speed
+        time_to_contact = gap / speed - state.control_delay
         strike_dist = STRIKE_THROUGH * min(1.0, speed / FAST_STRIKE_SPEED)
 
         if self._striking:
@@ -440,20 +440,36 @@ class AirHockeyAI:
             self._retrieve_step = self.RETRIEVE_PHASES.index(natural)
         return current
 
-    def _lead_target(self, state: GameState, lead_x: float, lead_y: float):
+    def _lead_target(self, state: GameState, prediction: PredictionState | None):
         """把目标从"冰壶现在的位置"提前到"球槌来得及赶到的、冰壶将要经过的位置"。
 
         按真实物理（摩擦、撞墙反弹）逐微步推演冰壶，取第一个满足
-            |冰壶(t) − 球槌| ≤ mallet_speed · t
+            |冰壶(t) − 球槌| ≤ mallet_speed · (t - control_delay)
         的点；MAX_LEAD_TIME 内都赶不上时，瞄冰壶在 MAX_LEAD_TIME 时的位置（仍在它前方的路径上）。
         追不上时不能退回瞄冰壶当前位置（会把球槌从拦截点叫走、一路追在球后面），
         也不能反复迭代"距离/速度"（冰壶比球槌快时会发散）。没有球槌速度模型时原样返回。
         """
         if self.mallet_speed is None or self.mallet_speed <= 0.0:
-            return lead_x, lead_y
+            return state.stone.x, state.stone.y
         stone = state.stone
         if math.hypot(stone.vx, stone.vy) <= RETRIEVE_EXIT_SPEED:
-            return lead_x, lead_y          # 基本静止或处于噪声带内，提前量没有意义
+            return state.stone.x, state.stone.y          # 基本静止或处于噪声带内，提前量没有意义
+        delay = state.control_delay
+        # 横向高速球的目标过早跨过对齐窗口会让 Y 一直等待。
+        # 只用一半的进入容差做额外横移，给跟随误差和观测抖动留余量。
+        if stone.vx:
+            delay = min(delay, 0.5 * ATTACK_ALIGN_ENTER / abs(stone.vx))
+        if prediction is not None and prediction.source_state is stone and prediction.lead_samples:
+            for elapsed, x, y in prediction.lead_samples:
+                if elapsed > self.MAX_LEAD_TIME + 1e-9:
+                    break
+                if max(abs(x - state.ai_x), abs(y - state.ai_y)) <= self.mallet_speed * (elapsed - delay):
+                    return x, y
+            last_t, x, y = prediction.lead_samples[-1]
+            if last_t <= self.MAX_LEAD_TIME + 1e-9 and (
+                    last_t >= self.MAX_LEAD_TIME - 1e-9 or last_t >= prediction.duration):
+                return x, y
+        # 独立调用 AI 或自定义预测器未提供完整微步时保留原推演路径。
         motion = StoneMotion(stone.x, stone.y)
         motion.set_immediate_velocity(stone.vx, stone.vy)
         substep = core.PREDICTION_SUBSTEP
@@ -462,7 +478,8 @@ class AirHockeyAI:
             step_dt = min(substep, self.MAX_LEAD_TIME - elapsed)
             motion.step(step_dt)
             elapsed += step_dt
-            if math.hypot(motion.x - state.ai_x, motion.y - state.ai_y) <= self.mallet_speed * elapsed:
+            # 单轴 X/Y 独立全速运动，到达时间由较大轴位移（切比雪夫距离）决定
+            if max(abs(motion.x - state.ai_x), abs(motion.y - state.ai_y)) <= self.mallet_speed * (elapsed - delay):
                 break
             if abs(motion.vx) < 1e-9 and abs(motion.vy) < 1e-9 and not motion.response_active:
                 break

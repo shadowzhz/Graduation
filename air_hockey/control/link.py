@@ -23,7 +23,7 @@ from .protocol import (
     AXIS_NAMES,
 )
 
-DEFAULT_PERIOD = 0.03
+DEFAULT_PERIOD = 0.01
 RECONNECT_INTERVAL = 2.0
 TARGET_MAX_AGE = 0.25
 ECHO_TIMEOUT = 1.0
@@ -288,7 +288,7 @@ class PLCLink:
         return self._run_on_worker("使能", self._enable_on_worker)
 
     # ---- 单轴操作：某个轴报故障 / 撞限位后只撤下那个轴，或单独回零 / 复位 ----
-    # 单轴使能不会让程序开始发运动：_motion_safe 要求 x_en 和 y_en 同时为真。
+    # 单轴使能也会请求授权，_motion_safe 要求 x_en 和 y_en 同时为真。
     def set_axis_enable(self, axis, enabled):
         """axis 为 "x" / "y"。使能走 _run_on_worker（要靠新状态才 arm）。"""
         axis = str(axis).lower()
@@ -327,7 +327,7 @@ class PLCLink:
         return self.set_axis_enable(axis, wanted), wanted
 
     def home_axis(self, axis):
-        """单轴回零。当前 MC_Home Mode=3：主动寻找参考点开关（见 PLCInterface.home_axis）。"""
+        """单轴回零。项目22 预期 MC_Home Mode=3，实际模式由 PLC 决定。"""
         axis = str(axis).lower()
         if axis not in AXIS_NAMES:
             return False

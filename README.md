@@ -3,13 +3,13 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.8+-3776AB.svg?logo=python&logoColor=white" alt="Python 3.8+">
   <img src="https://img.shields.io/badge/Platform-NVIDIA%20Jetson%20%7C%20Linux-76B900.svg?logo=nvidia&logoColor=white" alt="Platform: Jetson">
-  <img src="https://img.shields.io/badge/Industrial%20PLC-Siemens%20S7--1200-006487.svg?logo=siemens&logoColor=white" alt="Siemens S7-1200">
+  <img src="https://img.shields.io/badge/Industrial%20PLC-Siemens%20S7--1500T-006487.svg?logo=siemens&logoColor=white" alt="Siemens S7-1500T">
   <img src="https://img.shields.io/badge/Vision-OpenCV%20%7C%20GStreamer-blue.svg?logo=opencv&logoColor=white" alt="Vision">
   <img src="https://img.shields.io/badge/Status-Completed-brightgreen.svg" alt="Status: Completed">
 </p>
 
 > **Air Hockey: Real-Time Vision Tracking, Trajectory Prediction and Intelligent Control**  
-> 毕业设计工程项目 | 结合嵌入式边缘计算（NVIDIA Jetson）与工业控制（西门子 S7-1200 PLC）的空气冰壶实时对弈系统。
+> 毕业设计工程项目 | 结合嵌入式边缘计算（NVIDIA Jetson）与工业控制（西门子 S7-1500T PLC）的空气冰壶实时对弈系统。
 
 ---
 
@@ -20,7 +20,7 @@
 本课题结合嵌入式边缘计算与工业自动化控制技术，开发了一套完整的空气冰壶目标检测、运动追踪、状态估计、轨迹预测、控制规划与智能对弈系统：
 - 依托 **NVIDIA Jetson** 边缘计算平台实现高帧率视觉捕获与微步物理弹墙预测；
 - 驱动 AI 算法进行攻防对战决策；
-- 通过 **西门子 S7-1200 PLC** 工业通信接口输出控制指令驱动电机轴定位，实现软硬件深度闭环。
+- 通过 **西门子 S7-1500T PLC** 工业通信接口输出控制指令驱动电机轴定位，实现软硬件深度闭环。
 
 ---
 
@@ -31,7 +31,7 @@
 - 📐 **各向同性物理投影**：`raw → undistorted → table` 三层几何解耦，支持球台四点单应性透视变换（Homography），消除光学畸变与视角倾斜。
 - 🔮 **微步物理轨迹预测**：微步积分阻尼滑行、边墙弹性碰撞、球门圆弧柱反弹与进球判定，视觉、仿真、AI 三端共用统一物理核心。
 - 🤖 **纯连续导引 AI 决策**：全面采用纯连续物理导引生成击球与防守目标，状态机退化为纯观察器，杜绝边界模式切换跳变。
-- 🔒 **工业级 S7-1200 PLC 闭环通信**：通过 Snap7 实现 DB1/DB18 读写、心跳检测、序号握手与轴安全行程硬件保护互锁。
+- 🔒 **S7-1500T PLC 闭环通信**：通过 Snap7 实现 DB1/DB18 读写、心跳检测、序号握手和目标限幅，支持双单轴绝对定位与直线插补。
 
 ---
 
@@ -39,7 +39,7 @@
 
 ### 1. 端到端数据链路
 
-实时链路使用 `CurlingState` / `PredictionState` / `PlcTarget` 与实际轴位置反馈闭环，PLC 仅接收安全限幅后的目标位置：
+实时链路使用 `CurlingState` / `PredictionState` / `PlcTarget` 与实际轴位置反馈闭环，上位机将运动目标限制在配置的行程范围内：
 
 ```text
 CameraManager（Jetson / Linux: GStreamer appsink）
@@ -54,7 +54,7 @@ StoneTracker             常速关联 + 漏检维持（仅服务关联与 ROI）
 CameraGeometry           raw → undistorted → table（支持四点 Homography）
   │  table 坐标
   ▼
-KalmanFilter             实时默认常量速度；离线可选摩擦 / 墙碰撞感知 EKF
+KalmanFilter             实时默认 collision_aware，考虑摩擦和墙面碰撞
   │  CurlingState / StoneState(table)
   ▼
 TrajectoryPredictor      微步物理：摩擦减速 + 弹墙 + 门柱 + 进球
@@ -69,7 +69,7 @@ RallyController         纯连续物理导引（架空模式决策）：
 PlcControlAdapter        AI 半场限幅 + 时间戳
   │  PlcTarget（固定 600×1060 场地逻辑坐标，各向同性：1 单位 ≈ 0.909mm）
   ▼
-PLCLink(后台周期线程)      反馈/心跳/安全互锁/序号握手 → DB1.12 Real 终点 + DB1.90 序号
+PLCLink(后台周期线程)      反馈/心跳/安全互锁/序号握手 → DB1.20～55 目标块 → DB1.142 序号
   │  DB1/DB18 状态位置反馈（mm → 场地逻辑坐标）
   └─────────────────────────────────────────────────→ VisionRuntime / AirHockeyAI / RallyController
 ```
@@ -111,6 +111,14 @@ Camera -> VisionRuntime
 
 ## ⚡ 快速复现与运行 (Quick Start)
 
+### PLC 连接前核对
+
+本项目按 **S7-1500T（CPU 1511T-1 PN，项目22）** 编写。连接前请对照 [交接手册中的数据块与握手说明](HANDOFF.md#数据块与握手) 核实在线工程。Python 不自动识别协议版本。现场回零模式由 PLC 决定，项目22 预期 `MC_Home Mode=3`，回零可能移动轴。
+
+- 主入口 `main.py` 的 PLC 通信默认 100 Hz，终点死区为 1.5 mm。单轴定位和直线插补共用同一目标块。视觉窗口按 `m` 切换模式，未选或冲突时程序仍可能发目标。
+- 不传 `--plc` 时不连接设备。`--sim --plc` 会连接实际 PLC。视觉模式的 `--plc --dry-run` 仍写心跳，退出时尝试撤销使能。
+- [协议常量](air_hockey/control/protocol.py) 和 [数据读写](air_hockey/control/interface.py) 描述当前上位机行为。历史网络测试未验证完整的项目22 布局。
+
 ### 1. 标定与运行命令
 
 统一通过根目录入口 `main.py` 启动：
@@ -131,17 +139,20 @@ python3 main.py --sim
 # 5. 无窗口的相机采集与视觉处理基准
 python3 main.py --headless --benchmark-seconds 30 --perf-json benchmark.json
 
-# 6. 联动西门子 S7-1200 实机对弈
+# 6. 联动西门子 S7-1500T 实机对弈
 python3 -u main.py --plc 192.168.0.64 --record play.json
 ```
 
 ### 2. 实机现场调试辅助工具
 
 ```bash
+# 离线打印五点坐标映射，不连接设备
+python3 air_hockey/tools/probe_rally_points.py --dry-run
+
 # 不开相机的人工五点对齐与电机行程测试
 python3 air_hockey/tools/probe_rally_points.py --plc 192.168.0.64
 
-# 预演模式（保留 PLC 状态通信，记录控制目标，不下发运动指令）
+# 联机预演，记录目标但不下发，仍写心跳且退出时尝试撤销使能
 python3 -u main.py --plc 192.168.0.64 --dry-run --record shadow.json
 
 # 无摄像头运动仿真与控制评估
@@ -151,6 +162,25 @@ python3 air_hockey/evaluation/run_evaluation.py --runs 20 --noise 0 --seed 42 --
 # 全量自动化回归测试
 python3 tests/run_tests.py
 ```
+
+#### 实时延迟补偿和拦截评估
+
+视觉模式在球槌速度估计开启时默认补偿延迟。程序在 AI 决策前计算帧读出后的耗时，加上目标发布到 PLC 写完序号的近期中位数（近 3 秒最多 31 条，暂无样本时用半个通信周期，无 PLC 时为零）。程序保留原帧时间戳和目标有效期。可用 `--perf-json` 查看 `stages_ms.control_delay_ms` 的分布。
+
+- `--extra-delay-ms N` 补入曝光到读帧、PLC 写完到轴开始响应等未测时间的合计值，默认 0。请按现场测量设置，避免重复加入通信时间、起步位移和球槌行程。
+- 总补偿最多 100 ms。迎击窗口使用总补偿，追球时还会按横向速度限制补偿时间，给 X 轴对齐留出一半进入容差。防守线交点仍由整条轨迹计算。
+- `--no-delay-compensation` 关闭时间补偿，保留球槌移动提前量。`--mallet-speed 0` 同时关闭两者。
+- 实时预测保留前 0.6 秒的物理微步供 AI 复用，录像继续保存原采样轨迹。相机有新帧就通知处理线程，处理落后时只取最新帧。
+
+以下命令在本机进行离线对照实验，无需相机和 PLC。
+
+```bash
+python3 -m air_hockey.evaluation.interception --runs 10 --seed 200 --delays 0 30 60 100 --json interception.json
+```
+
+每个延迟分别开关补偿，使用相同噪声测试 10 种来球，包括直射、斜射、左右弹墙、门柱和短时遮挡。用 `--speed` 设置单轴速度（场地单位/秒），用 `--noise` 设置位置噪声标准差（场地单位）。延迟按 10 ms 递增，范围 0 到 100 ms。JSON 记录每次首次接触时间和漏接距离。场景标签按无球槌时的自由轨迹划分。
+
+模型按 100 Hz 采样，以双单轴恒速上限执行延迟目标。球心与槌心距离不超过两者半径之和即算接触。模型没有模拟电机加减速、PLC 握手、真实图像误检和接触后的反弹，接触率不能直接当作实机守门成功率。
 
 ### 3. Jetson 部署与硬件解码
 
@@ -184,11 +214,11 @@ Jetson 上视觉模式默认使用 2 个 OpenCV 并行线程。现场开启预�
 1. **高速图像采集**：GStreamer 原生 appsink 解码 + 线程安全单帧覆盖缓存；不以请求/协商 FPS 替代实测帧率。
 2. **目标检测与动态局部 ROI**：HSV 颜色阈值 + 面积/半径/圆形度几何筛选，基于上一帧预测位置的动态 ROI 降低计算量，输出统一 `CurlingState`。
 3. **单目标追踪**：原始像素坐标下的常速关联与漏检维持，负责目标关联与动态 ROI 预测。
-4. **卡尔曼状态估计**：实时默认使用常量速度模型（`[px, py, vx, vy]`），并启用机动检测：归一化新息平方超过门限时从最近两次观测拟合速度。仿真中被击打后 50ms 内速度估计收敛到 92%（传统滤波需 420ms）。
+4. **卡尔曼状态估计**：实时默认使用墙碰撞感知模型（`[px, py, vx, vy]`），并启用机动检测：归一化新息平方超过门限时从最近两次观测拟合速度。仿真中被击打后 50ms 内速度估计收敛到 92%（传统滤波需 420ms）。
 5. **坐标系几何映射**：`raw → undistorted → table` 三层解耦；支持**球台四点 Homography**（透视校正），速度采用空间微元有限差分换算。
 6. **微步物理轨迹预测**：微步积分处理摩擦阻尼、边墙弹性碰撞、门柱圆弧反弹与进球穿透判定；视觉、仿真、AI 共用同一物理预测核心。
 7. **AI 智能防守与对弈决策**：实时模式复用预测轨迹计算门线截距；身后球按侧移、后退、对齐、击球分段回收，杜绝自家门乌龙。
-8. **PLC 通信与安全互锁**：按 S7-1200（CPU 1211C）DB1/DB18 协议收发；只下发 X/Y 终点（Real）和递增序号，通过心跳与到位状态形成安全互锁。
+8. **PLC 通信与安全互锁**：按项目22 的 DB1/DB18 布局读写。后台线程检查授权、心跳、轴状态和目标时效，先写 LREAL 目标块，再写 DINT 序号。序号确认与轴到位分别判断。
 
 ---
 
@@ -255,7 +285,7 @@ Graduation/
 * [x] **卡尔曼滤波状态估计层**（常量速度模型 + 机动门限检测）
 * [x] 单目内参标定与**球台四点 Homography 透视校正**
 * [x] 视觉、仿真、AI 三端统一的微步物理轨迹预测核心
-* [x] 西门子 S7-1200 DB1/DB18 闭环控制与安全限幅机制
+* [x] 西门子 S7-1500T DB1/DB18 闭环控制与安全限幅机制
 * [x] 桌面仿真环境、多组实验评估与统一日志容灾记录器
 * [x] 自动化功能回归测试套件
 

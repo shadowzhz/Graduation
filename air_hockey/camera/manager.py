@@ -177,6 +177,9 @@ class CameraManager:
     def get_latest_frame(self):
         return self.frame_buffer.get_latest_frame()
 
+    def wait_next_frame(self, after, timeout=0.05):
+        return self.frame_buffer.wait_next(after, timeout)
+
     def get_stats(self):
         return self._stats.snapshot()
 

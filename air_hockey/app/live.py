@@ -18,6 +18,7 @@ from ..camera import CameraConfig, CameraManager
 from ..control import MotionLimits, PLCLink, PlcControlAdapter
 from ..control.limits import TRAVEL_X_MAX, TRAVEL_X_MIN, TRAVEL_Y_MAX, TRAVEL_Y_MIN
 from ..control.link import TARGET_MAX_AGE
+from ..control.protocol import PLC_PROFILE
 from ..recording import RuntimeRecorder
 from .diagnostics import PreviewVideo, close_on_interrupt
 from .perf import LatencySamples, build_perf_report, print_latency_report
@@ -76,13 +77,17 @@ def start_plc(args, runtime, rally):
     runtime.ai.recovery_bounds = plc.reachable_bounds
     # 回收按相同命令范围判断能否接触；不可达时清目标，不能直穿冰壶回位。
     rally.reachable_bounds = plc.reachable_bounds
-    print("[PLC] 终点模式：只下发 AI 终点；速度/加速度由 MC_MoveAbsolute 的 Velocity 和 TIA 工艺对象设置决定")
+    print(f"[PLC] 预期协议 {PLC_PROFILE}，双单轴绝对定位或直线插补，运动参数由 PLC 决定")
+    if args.dry_run:
+        print("[PLC] 预演仍写心跳，退出时尝试撤销轴使能")
+    else:
+        print("[PLC] 请核对运动模式。项目22 预期 MC_Home Mode=3，回零可能移动轴")
     print("[PLC] 行程保护：命令夹在机械行程内缩余量之内；越界由硬件限位开关负责")
     plc.start()
     return plc
 
 
-def plc_status_text(plc, feedback, now):
+def plc_status_text(plc, feedback, now, *, dry_run=False):
     """状态栏的 PLC 部分；返回 (文字, (armed, safe))。"""
     safe = (feedback is not None and PLCLink._motion_safe(feedback)
             and 0 <= now - feedback.stamp <= TARGET_MAX_AGE
@@ -103,8 +108,12 @@ def plc_status_text(plc, feedback, now):
         text += " | PLC " + " / ".join(parts) + "：禁止运动"
     elif not feedback.axes_ready or not feedback.plc_echo_ok or feedback.comm_lost:
         text += " | PLC 轴未就绪或心跳异常：禁止运动"
+    elif dry_run:
+        text += " | PLC 联机预演，写心跳，不下发目标"
+    elif feedback.motion_mode not in ("single", "linear"):
+        text += " | PLC 模式未选、冲突或未知，请核对模式。程序仍可能下发目标"
     elif not armed:
-        text += " | PLC 未授权：请现场按 E 使能"
+        text += " | PLC 未授权，需人工使能"
     else:
         text += f" | PLC 实际位置 ({feedback.x:.0f},{feedback.y:.0f})"
     return text, (armed, safe)
@@ -194,8 +203,11 @@ class LiveSession:
             self.plc_adapter = PlcControlAdapter(self.plc.reachable_bounds)
             if self.window is not None and not args.dry_run:
                 self.window.attach_plc(self.plc)
-            print(f"PLC 状态读取与运动控制已启动：{args.plc} @ {args.plc_rate:g} Hz；轴需现场主动使能")
+            print(f"PLC 通信线程已启动，地址 {args.plc}，目标频率 {1 / self.plc.period:g} Hz")
 
+        if not args.no_delay_compensation and args.mallet_speed > 0:
+            self.runtime.delivery_seconds = self.plc.latency.delivery_seconds if self.plc else lambda: 0.0
+            self.runtime.extra_delay = args.extra_delay_ms / 1000.0
         self._print_banner()
 
     def _print_banner(self):
@@ -211,7 +223,7 @@ class LiveSession:
             )
         print("视觉管线：每帧对最新帧做检测")
         print(f"Direct play: READY={READY_POSITION}; 检测到就防守/击球，不等二次确认；"
-              f"{'DRY-RUN：仅观察，不发送运动/使能/回零/复位' if args.dry_run else '轴运动仍需人工 E 授权'}")
+              f"{'DRY-RUN 不下发运动目标' if args.dry_run else '连接 PLC 后需人工使能'}")
         print("机器半场主动击球/回收，真人半场准备防守；无 PLC 时球槌为 software fallback。")
         print("视觉校正:")
         print(f"  camera calibration: {args.calibration}")
@@ -261,11 +273,12 @@ class LiveSession:
 
         try:
             while not self.stop.is_set() and not window_closed():
-                frame = self.camera.get_latest_frame()
-                if frame is None or frame.sequence == last_sequence:
+                frame = self.camera.wait_next_frame(last_sequence)
+                if self.stop.is_set() or window_closed():
+                    break
+                if frame is None:
                     if self.camera.error is not None:
                         raise RuntimeError(f"摄像头采集已停止：{self.camera.error}") from self.camera.error
-                    time.sleep(0.001)
                     continue
                 self.skipped_frames += max(0, frame.sequence - (last_sequence if last_sequence >= 0 else 0) - 1)
                 last_sequence = frame.sequence
@@ -317,6 +330,8 @@ class LiveSession:
             samples.add("detect_ms", runtime.last_detect_ms)
             samples.add("prediction_ms", runtime.last_predict_ms)
             samples.add("ai_ms", runtime.last_ai_ms)
+            if result.ai_decision is not None:
+                samples.add("control_delay_ms", runtime.last_control_delay * 1000.0)
             if frame.gst_pts_ns is not None:
                 self.gst_pts_count += 1
 
@@ -343,7 +358,7 @@ class LiveSession:
             status_text += " | DRY-RUN: motion blocked"
         plc_gate = plc_text = None
         if plc is not None:
-            plc_text, plc_gate = plc_status_text(plc, feedback, time.perf_counter())
+            plc_text, plc_gate = plc_status_text(plc, feedback, time.perf_counter(), dry_run=self.args.dry_run)
             status_text += plc_text
         self._log_gate_change(result, frame, feedback, status_text, plc_gate)
         if not self.headless:

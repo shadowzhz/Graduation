@@ -8,7 +8,7 @@ PredictionState 打包一次轨迹预测的完整结果（采样轨迹、终点�
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..game_state import CurlingState
 
@@ -27,6 +27,8 @@ class PredictionState:
     endpoint: tuple[float, float]
     duration: float
     source_state: CurlingState
+    # 仅供实时 AI 使用的前段微步 (秒, x, y)，不改变展示和录像的采样率。
+    lead_samples: list[tuple[float, float, float]] = field(default_factory=list, repr=False)
 
     def __len__(self) -> int:
         return len(self.trajectory)
