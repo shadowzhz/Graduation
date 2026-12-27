@@ -22,7 +22,7 @@ from ..control.protocol import PLC_PROFILE
 from ..recording import RuntimeRecorder
 from .diagnostics import PreviewVideo, close_on_interrupt
 from .perf import LatencySamples, build_perf_report, print_latency_report
-from .preview import PreviewBrightness, VisionWindow, encode_preview_ppm
+from .preview import PreviewBrightness, VisionWindow, bgr_to_ppm, render_preview_frame
 from .rally import READY_POSITION, RallyController, RallyState
 from .renderer import format_status
 from .vision_runtime import VisionRuntime
@@ -42,13 +42,17 @@ def submit_rally_target(result, adapter, plc, *, dry_run=False, arm_generation=N
         return None
     try:
         bounds = getattr(plc, "reachable_bounds", None) if plc is not None else None
-        effective_adapter = (
-            PlcControlAdapter(
+        effective_adapter = adapter
+        if bounds is not None and not (
+            adapter.x_min >= bounds[0]
+            and adapter.x_max <= bounds[1]
+            and adapter.y_min >= bounds[2]
+            and adapter.y_max <= bounds[3]
+        ):
+            effective_adapter = PlcControlAdapter(
                 (max(adapter.x_min, bounds[0]), min(adapter.x_max, bounds[1]),
                  max(adapter.y_min, bounds[2]), min(adapter.y_max, bounds[3]))
             )
-            if bounds is not None else adapter
-        )
         request = effective_adapter.build_target(*rally.target, result.frame.timestamp)
     except ValueError:
         if plc is not None:
@@ -301,10 +305,10 @@ class LiveSession:
         """
         armed_now = plc is not None and plc.armed
         generation = None if plc is None else plc.arm_generation
-        if self._plc_armed and not armed_now:
+        if ((self._plc_armed and not armed_now)
+                or (self._plc_arm_generation is not None and generation != self._plc_arm_generation)):
             self.rally.reset()
-        elif self._plc_arm_generation is not None and generation != self._plc_arm_generation:
-            self.rally.reset()
+            self.runtime._reset_ai_memory()
         self._plc_armed = armed_now
         self._plc_arm_generation = generation
         return armed_now
@@ -375,7 +379,8 @@ class LiveSession:
     def _log_gate_change(self, result, frame, feedback, status_text, plc_gate):
         """回合状态 / 追踪 / PLC 门控任一变化时打印一行 [rally]。"""
         track = result.track
-        track_key = None if track is None else (track.track_id, track.state)
+        # 只看身份与确认状态：漏检宽限期内 ACTIVE↔LOST 逐帧闪烁不该刷屏并阻塞视觉线程
+        track_key = None if track is None else (track.track_id, result.track_confirmed)
         gate = result.rally.state, result.rally.reason, track_key, plc_gate
         if gate == self._last_gate:
             return
@@ -437,12 +442,13 @@ class LiveSession:
                 seen = seq
 
                 encode_start = time.perf_counter() if self.samples is not None else 0.0
-                ppm_data = encode_preview_ppm(
+                frame_bgr = render_preview_frame(
                     result, self.runtime.table_roi, self.runtime.camera_geometry,
                     brightness.gain(result.frame.image),
                 )
+                ppm_data = bgr_to_ppm(frame_bgr)
                 if self.preview_video is not None:
-                    self.preview_video.offer(ppm_data, result.frame.timestamp)
+                    self.preview_video.offer(frame_bgr, result.frame.timestamp)
                 if self.samples is not None:
                     self.samples.add("preview_encode_ms", (time.perf_counter() - encode_start) * 1000.0)
                 with self.preview_lock:

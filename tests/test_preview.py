@@ -14,7 +14,7 @@ from air_hockey.camera.types import Frame
 from air_hockey.game_state import CurlingState
 from air_hockey.prediction import PredictionState
 from air_hockey.vision.types import Detection
-from air_hockey.app.preview import DISPLAY_WIDTH, PreviewBrightness, encode_preview_ppm
+from air_hockey.app.preview import DISPLAY_WIDTH, PreviewBrightness, encode_preview_ppm, render_preview_frame
 from air_hockey.app.renderer import COLOR_PUCK, COLOR_TABLE, COLOR_TARGET
 
 
@@ -107,12 +107,12 @@ def test_preview_brightness_compensates_flicker_and_follows_slowly():
 def test_diagnostic_video_uses_the_actual_preview_and_its_source_timestamp():
     result = make_result(42.0)
     result.frame.image[:] = (10, 20, 30)
-    ppm = encode_preview_ppm(result, TABLE_ROI, MockGeometry())
+    frame_bgr = render_preview_frame(result, TABLE_ROI, MockGeometry())
 
     with TemporaryDirectory() as temporary, patch("air_hockey.app.diagnostics.cv2.VideoWriter") as writer:
         folder = Path(temporary)
         with PreviewVideo(folder) as recording:
-            recording.offer(ppm, result.frame.timestamp)
+            recording.offer(frame_bgr, result.frame.timestamp)
 
         assert writer.call_args.args[-1] == (DISPLAY_WIDTH, 360)
         frame = writer.return_value.write.call_args.args[0]
@@ -120,6 +120,35 @@ def test_diagnostic_video_uses_the_actual_preview_and_its_source_timestamp():
         stamps = (folder / "preview-timestamps.jsonl").read_text().splitlines()
         assert [json.loads(line) for line in stamps] == [{"index": 0, "timestamp": result.frame.timestamp}]
         writer.return_value.release.assert_called_once()
+
+
+def test_prune_diagnostics_rotates_only_auto_created_dirs():
+    from air_hockey.app.diagnostics import _prune_diagnostics
+
+    with TemporaryDirectory() as temporary:
+        parent = Path(temporary)
+        manual = parent / "2026-12-09_1419_X轴限位"
+        manual.mkdir()
+        (parent / "README.md").write_text("keep", encoding="utf-8")
+        names = [
+            "2026-12-09_140001_sim_a",
+            "2026-12-09_140002_vision_b",
+            "2026-12-09_140003_sim_c",
+            "2026-12-09_140004_vision_d",
+        ]
+        for name in names:
+            (parent / name).mkdir()
+
+        # max_runs=3 表示为即将新建的目录留出 1 个位置，最多保留 2 个旧自动目录
+        _prune_diagnostics(parent, max_runs=3)
+
+        remaining = sorted(p.name for p in parent.iterdir())
+        assert remaining == [
+            "2026-12-09_140003_sim_c",
+            "2026-12-09_140004_vision_d",
+            "2026-12-09_1419_X轴限位",
+            "README.md",
+        ]
 
 
 def test_diagnostics_summarize_captures_all_axis_and_limit_error_codes():

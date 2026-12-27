@@ -100,10 +100,31 @@ def _summarize(folder, perf_path, start, exit_code):
     _write_json(folder / "summary.json", result)
 
 
+MAX_DIAGNOSTIC_RUNS = 20
+_AUTO_RUN_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{6}_(sim|vision)_.+$")
+
+
+def _prune_diagnostics(parent, max_runs=MAX_DIAGNOSTIC_RUNS):
+    """仅轮转自动创建的诊断目录，保留手工命名的排查目录与 README。"""
+    if max_runs < 1:
+        return
+    candidates = sorted(
+        path for path in parent.iterdir()
+        if path.is_dir() and _AUTO_RUN_DIR_RE.match(path.name)
+    )
+    overflow = len(candidates) - (max_runs - 1)
+    for stale in candidates[:max(0, overflow)]:
+        try:
+            shutil.rmtree(stale)
+        except OSError as exc:
+            print(f"[diag] 无法清理旧诊断目录 {stale.name}：{exc}", file=sys.stderr)
+
+
 @contextmanager
-def record_run(args, project_root):
+def record_run(args, project_root, max_runs=MAX_DIAGNOSTIC_RUNS):
     parent = project_root / "runs" / "diagnostics"
     parent.mkdir(parents=True, exist_ok=True)
+    _prune_diagnostics(parent, max_runs=max_runs)
     mode = "sim" if args.sim else "vision"
     folder = Path(tempfile.mkdtemp(
         prefix=f"{datetime.now():%Y-%m-%d_%H%M%S}_{mode}_", dir=str(parent)
@@ -164,13 +185,14 @@ class PreviewVideo:
         self.thread.start()
         return self
 
-    def offer(self, ppm, timestamp):
+    def offer(self, frame_bgr, timestamp):
+        """直接接收渲染后的 BGR ndarray，避免经过 PPM 编解码和 RGB/BGR 来回转换。"""
         if self.stop.is_set() or (
             self.last_scheduled is not None and timestamp - self.last_scheduled < 1 / self.fps
         ):
             return
         try:
-            self.pending.put_nowait((ppm, timestamp))
+            self.pending.put_nowait((frame_bgr, timestamp))
         except queue.Full:
             return
         self.last_scheduled = timestamp
@@ -182,13 +204,10 @@ class PreviewVideo:
                 index = 0
                 while not self.stop.is_set() or not self.pending.empty():
                     try:
-                        ppm, timestamp = self.pending.get(timeout=0.1)
+                        frame_bgr, timestamp = self.pending.get(timeout=0.1)
                     except queue.Empty:
                         continue
-                    header, pixels = ppm.split(b"\n", 1)
-                    _, width_text, height_text, _ = header.split()
-                    width, height = int(width_text), int(height_text)
-                    rgb = np.frombuffer(pixels, dtype=np.uint8).reshape(height, width, 3)
+                    height, width = frame_bgr.shape[:2]
                     if video is None:
                         video = cv2.VideoWriter(
                             str(self.folder / "preview.avi"), cv2.VideoWriter_fourcc(*"MJPG"),
@@ -196,7 +215,7 @@ class PreviewVideo:
                         )
                         if not video.isOpened():
                             raise OSError("无法创建 preview.avi")
-                    video.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                    video.write(frame_bgr)
                     stamps.write(json.dumps({"index": index, "timestamp": timestamp}) + "\n")
                     index += 1
         except (OSError, ValueError, cv2.error) as exc:

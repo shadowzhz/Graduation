@@ -168,7 +168,7 @@ def test_stop_timeout_keeps_ownership_until_capture_thread_exits():
     assert released == opened
 
 
-def test_gst_selects_software_decode_without_jetson_plugins():
+def test_gst_requires_jetson_hardware_decode_plugins():
     from air_hockey.camera.gst_backend import GStreamerBackend
 
     for jetson_plugins in (False, True):
@@ -200,16 +200,19 @@ def test_gst_selects_software_decode_without_jetson_plugins():
         repository.Gst = gst
         with patch.dict("sys.modules", {"gi": gi, "gi.repository": repository}):
             backend = GStreamerBackend(CameraConfig())
-            backend.open("/dev/video2")
-            backend.release()
-
-        description = descriptions[0]
-        if jetson_plugins:
-            assert "nvv4l2decoder mjpeg=1 ! nvvidconv" in description
-            assert "jpegdec" not in description
-        else:
-            assert "jpegdec ! videoconvert" in description
-            assert "nvv4l2decoder" not in description and "nvvidconv" not in description
+            if jetson_plugins:
+                backend.open("/dev/video2")
+                backend.release()
+                description = descriptions[0]
+                assert "nvv4l2decoder mjpeg=1 ! nvvidconv ! video/x-raw,format=BGRx" in description
+                assert "jpegdec" not in description
+            else:
+                try:
+                    backend.open("/dev/video2")
+                except RuntimeError as exc:
+                    assert "nvv4l2decoder" in str(exc) and "nvvidconv" in str(exc)
+                else:
+                    raise AssertionError("缺少 Jetson 硬件解码插件时应报错")
 
 
 def test_gst_bus_eos_and_error_are_not_silent():

@@ -207,10 +207,9 @@ class AirHockeyAI:
             lead_x, lead_y = self._lead_target(state, prediction)
             aim_x = clamp(lead_x + error, safe_left, safe_right)
             align_limit = ATTACK_ALIGN_EXIT if self._attack_aligned else ATTACK_ALIGN_ENTER
-            self._attack_aligned = (
-                abs(state.ai_x - aim_x) <= align_limit
-                and abs(state.ai_x - state.stone.x) <= contact
-            )
+            # 按预测拦截点 aim_x 判定对齐；叠加 |ai_x - stone.x| <= contact 在高速斜射
+            # （|lead_x - stone.x| > contact）时会数学互斥，导致球槌站到 lead_x 仍锁死 Y。
+            self._attack_aligned = abs(state.ai_x - aim_x) <= align_limit
             live_incoming = (
                 self.mallet_speed is not None
                 and state.stone.vy < -core.STONE_STOP_SPEED

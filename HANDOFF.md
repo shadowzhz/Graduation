@@ -49,7 +49,7 @@
 - `air_hockey/control/protocol.py`：DB1/DB18 偏移和模式位、Snap7 兼容导入。
 - `air_hockey/control/interface.py`：`_prepare_move` 坐标换算 + 1.5 mm 死区 + `seq_ack` 未确认去重 + 受阻限次补发；命令余量在 `control/limits.py`（机械行程 X -190..222 / Y -129..187，命令范围 X -179..211 / Y -114..172）；`PlcControlAdapter` 与 `submit_rally_target` 均强制交集限幅。
 - `air_hockey/ai.py`：冲门判断 `_goal_guard_decision`、提前量 `_lead_target`、对齐门控与低速衰减 `_strike_through`、夹取可达站位死球回收 `_retrieve_phase` / `_choose_stalled_stone_target`。
-- `air_hockey/camera/`：非 Jetson 软件解码直接协商 `BGR` 免除每帧四通道转换拷贝；`_stop_locked` 异常退出确保清理线程与后端引用。
+- `air_hockey/camera/`：仅使用 Jetson NVIDIA 硬件解码（`nvv4l2decoder` + `nvvidconv` -> `BGRx`），缺少硬解插件直接报错；`_stop_locked` 异常退出确保清理线程与后端引用。
 
 ## 3. 测试与验证状态
 - 2026-12-09 在 Jetson 的 Python 3.8.10 环境运行 `python3 tests/run_tests.py`，366 项通过。

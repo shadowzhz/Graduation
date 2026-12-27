@@ -534,3 +534,27 @@ def test_medium_diagonal_incoming_holds_y_until_x_aligned():
     assert dec_go.target_y > home + 50.0, f"X 已对齐后 Y 应前冲迎击: {dec_go}"
 
 
+def test_fast_diagonal_incoming_unlocks_y_when_aligned_to_lead_x():
+    """高速斜射 |lead_x - stone.x| > contact 时，球槌站到 lead_x 必须放行 Y；未对齐 lead_x 时仍锁 Y。"""
+    bounds = PLCLink("offline").reachable_bounds
+    ai = AirHockeyAI(mallet_speed=500.0, recovery_bounds=bounds)
+    home = ai_home_y()
+    contact = layout.STONE_RADIUS + layout.MALLET_RADIUS
+    # 球在 (160, 480) 高速斜向右上方冲向右侧 (vx=450, vy=-180)
+    base = replace(_live_state(160.0, 480.0, 450.0, -180.0), ai_x=320.0, ai_y=home)
+    lead_x, lead_y = ai._lead_target(base, None)
+    assert abs(lead_x - base.stone.x) > contact, (lead_x, base.stone.x, contact)
+    assert lead_y > home + 50.0, (lead_y, home)
+
+    # 1. 球槌已站到 lead_x：不应因 |ai_x - stone.x| > contact 而死锁 Y
+    at_lead = replace(base, ai_x=lead_x)
+    dec_go = ai.choose_target(at_lead)
+    assert dec_go.target_y > home + 50.0, f"已对齐 lead_x 仍锁死 Y: {dec_go}"
+
+    # 2. 球槌远离 lead_x（即使紧贴当前 stone.x）：必须先锁住 Y 去对齐拦截点
+    ai_far = AirHockeyAI(mallet_speed=500.0, recovery_bounds=bounds)
+    at_stone = replace(base, ai_x=base.stone.x)
+    dec_wait = ai_far.choose_target(at_stone)
+    assert dec_wait.target_y == home, f"未对齐 lead_x 时 Y 不应提前前冲: {dec_wait}"
+
+

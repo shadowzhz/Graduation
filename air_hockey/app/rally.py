@@ -167,7 +167,7 @@ class RallyController:
             leaving = direction == "outgoing"
             self._letting_go = leaving
             if not leaving:
-                # 状态与目标防抖：在 ATTACKING 与 DEFENDING 之间切换时受最小驻留时间保护
+                # 状态防抖：在 ATTACKING 与 DEFENDING 之间切换时受最小驻留时间保护（仅作用于显示与日志）
                 desired_state = RallyState.ATTACKING if machine_half else RallyState.DEFENDING
                 held_state = (previous in (RallyState.ATTACKING, RallyState.DEFENDING)
                               and desired_state != previous
@@ -222,12 +222,8 @@ class RallyController:
                             reason = "machine-half puck moving: pursue"
                         else:
                             reason = "human-half puck: defend/prepare"
-                        if held_state and self._last_target is not None:
-                            # 驻留只锁策略对应的纵向位置，横向拦截点继续跟最新决策走：
-                            # 整个坐标冻住会把 X 也压 80ms，随后再一起跳，拦快球更吃反应。
-                            target = (decision.target_x, self._last_target[1])
-                        else:
-                            target = (decision.target_x, decision.target_y)
+                        # held_state 仅驻留 RallyState 用于显示与日志，目标直接透传 AI 连续决策
+                        target = (decision.target_x, decision.target_y)
                         # 防守线后方（后场盲区边缘）不保留遮挡保持目标，避免盲区丢帧/重现时来回乱跑
                         self._last_target = None if stone.y < core.AI_HOME_Y else target
                         self._last_active_state = self.state

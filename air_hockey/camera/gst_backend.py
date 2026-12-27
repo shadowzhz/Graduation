@@ -1,4 +1,4 @@
-"""GStreamer camera backend with explicitly owned BGR/BGRx frames."""
+"""GStreamer camera backend with Jetson hardware MJPEG decoding (BGRx frames)."""
 
 import time
 from fractions import Fraction
@@ -35,14 +35,27 @@ class GStreamerBackend:
         width = self.config.width
         height = self.config.height
         fps = Fraction(str(self.config.requested_fps)).limit_denominator(1000)
-        has_nv = all(Gst.ElementFactory.find(name) for name in ("nvv4l2decoder", "nvvidconv"))
-        decoder = "nvv4l2decoder mjpeg=1 ! nvvidconv" if has_nv else "jpegdec ! videoconvert"
-        raw_format = "BGRx" if has_nv else "BGR"
+
+        # 用 GStreamer 直接从摄像头拿 MJPG 流,在 Jetson 上会自动启用英伟达硬件解码
+        missing = [name for name in ("nvv4l2decoder", "nvvidconv") if not Gst.ElementFactory.find(name)]
+        
+        # 检测当前机器有没有英伟达的硬件解码插件
+        if missing:
+            raise RuntimeError(f"缺少 Jetson GStreamer 硬件解码插件: {', '.join(missing)}")
+        
+        # 流水线描述语法，传输字符串
         pipeline_desc = (
+            # 找摄像头
             f"v4l2src device={device} io-mode=2 ! "
-            f"image/jpeg,width={width},height={height},framerate={fps.numerator}/{fps.denominator} ! "
-            f"{decoder} ! video/x-raw,format={raw_format} ! "
-            "appsink name=sink emit-signals=false max-buffers=1 drop=true sync=false "
+
+            # 告诉摄像头该用什么压缩格式、分辨率、帧率
+            f"image/jpeg,width={width},height={height},framerate={fps.numerator}/{fps.denominator} ! "  
+
+            # 解压传输来的压缩格式，把解压出来的格式转换成 CPU 和 OpenCV 能直接算的颜色格式，要求转出来的必须是未压缩像素并规定通道顺序
+            "nvv4l2decoder mjpeg=1 ! nvvidconv ! video/x-raw,format=BGRx ! "    
+
+            # 将其交给 Python 程序，max-buffers=1（只缓存 1 帧），drop=true（处理不过来直接丢旧帧）
+            "appsink name=sink emit-signals=false max-buffers=1 drop=true sync=false "      
             "qos=false enable-last-sample=false wait-on-eos=false"
         )
         try:
@@ -87,8 +100,8 @@ class GStreamerBackend:
         if not valid_fps or numerator <= 0 or denominator <= 0:
             raise RuntimeError("GStreamer caps 中帧率无效")
         fmt = structure.get_value("format")
-        if fmt not in ("BGR", "BGRx"):
-            raise RuntimeError("GStreamer appsink 未协商 BGR/BGRx 输出")
+        if fmt != "BGRx":
+            raise RuntimeError("GStreamer appsink 未协商 BGRx 输出")
         self.info = CameraInfo(
             device=self._device,
             backend="GStreamer",
@@ -127,16 +140,14 @@ class GStreamerBackend:
             raise RuntimeError(f"GStreamer {self._device} buffer map 失败")
         try:
             # GstVideoMeta may specify padded strides/offsets. Without querying
-            # them, only tightly packed BGR/BGRx is safe to interpret as pixels.
-            fmt = structure.get_value("format")
-            channels = 3 if fmt == "BGR" else 4
-            expected = height * width * channels
+            # them, only tightly packed BGRx is safe to interpret as pixels.
+            expected = height * width * 4
             if len(mapped.data) != expected:
                 raise RuntimeError(
-                    f"GStreamer {self._device} {fmt} buffer 大小 {len(mapped.data)} != {expected}; "
+                    f"GStreamer {self._device} BGRx buffer 大小 {len(mapped.data)} != {expected}; "
                     "可能存在 stride/offset，不能安全转换"
                 )
-            pixels = np.frombuffer(mapped.data, dtype=np.uint8).reshape((height, width, channels))
+            pixels = np.frombuffer(mapped.data, dtype=np.uint8).reshape((height, width, 4))
             image = pixels.copy()
             convert_ms = 0.0
         finally:

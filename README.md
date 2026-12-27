@@ -193,7 +193,7 @@ python3 -m air_hockey.evaluation.interception --runs 10 --seed 200 --delays 0 30
 ~/.local/bin/graduation
 ```
 
-新部署可在 Jetson 桌面终端直接运行 `python3 main.py`。有多台相机时，建议用 `--camera-device` 指定 `/dev/v4l/by-id/` 下对应的采集设备。检测到 `nvv4l2decoder` 和 `nvvidconv` 时，GStreamer 会使用 NVIDIA 硬解。相机位置或球台几何有变化时，应重新标定。
+新部署可在 Jetson 桌面终端直接运行 `python3 main.py`。有多台相机时，建议用 `--camera-device` 指定 `/dev/v4l/by-id/` 下对应的采集设备。GStreamer 仅使用 Jetson NVIDIA 硬解插件（`nvv4l2decoder`、`nvvidconv`）。相机位置或球台几何有变化时，应重新标定。
 
 现场 45 秒无窗口测试平均采集 182 FPS、处理 132 FPS。200 FPS 是相机的协商规格，性能报告中的采集和处理速率均来自实测。详情见 [Jetson 现场部署复核](docs/Jetson系统.md#2026-12-09-现场部署复核)。
 

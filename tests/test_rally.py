@@ -375,47 +375,82 @@ def test_invalid_ai_target_does_not_let_hold_revive_the_old_target():
 
 
 def test_plc_disarm_clears_cross_puck_rally_memory():
-    """★ F11 回归：撤权/回零/复位/重连（armed True->False）要清掉 Rally 记忆。"""
+    """★ F11 回归：撤权/回零/复位/重连（armed True->False）要清掉 Rally 与 AI 记忆。"""
     class FakePLC:
         def __init__(self, armed, generation=0):
             self.armed = armed
             self.arm_generation = generation
 
+    class FakeRuntime:
+        def __init__(self):
+            self.resets = 0
+            self.ai = AirHockeyAI()
+            self.ai._retrieving = True
+            self.ai._retrieve_step = 2
+            self.ai._striking = True
+            self.ai._goal_guard = True
+
+        def _reset_ai_memory(self):
+            self.resets += 1
+            self.ai.reset()
+
     session = LiveSession.__new__(LiveSession)
     session.rally = RallyController()
+    session.runtime = FakeRuntime()
     session._plc_armed = True
     session._plc_arm_generation = 0
     session.rally._last_target = (350.0, 350.0)
     assert not session._note_plc_arming(FakePLC(False, 1))
     assert session.rally._last_target is None
+    assert session.runtime.resets == 1
+    assert not (session.runtime.ai._retrieving or session.runtime.ai._retrieve_step
+                or session.runtime.ai._striking or session.runtime.ai._goal_guard)
     assert session._note_plc_arming(FakePLC(True, 2))
+    assert session.runtime.resets == 2
 
 
 def test_rearm_clears_rally_memory_accumulated_while_disarmed():
-    """★ F11 回归：撤权期间处理线程仍在跑，复权那一帧必须清掉这期间攒下的记忆。"""
+    """★ F11 回归：撤权期间处理线程仍在跑，复权那一帧必须清掉这期间攒下的 Rally 与 AI 记忆。"""
     class FakePLC:
         def __init__(self, armed, generation):
             self.armed = armed
             self.arm_generation = generation
 
+    class FakeRuntime:
+        def __init__(self):
+            self.resets = 0
+            self.ai = AirHockeyAI()
+
+        def _reset_ai_memory(self):
+            self.resets += 1
+            self.ai.reset()
+
     controller = RallyController()
     session = LiveSession.__new__(LiveSession)
     session.rally = controller
+    session.runtime = FakeRuntime()
     session._plc_armed = True
     session._plc_arm_generation = 0
 
     held = tick(controller, observation(1.0, x=420, y=250, vy=0)).target
     assert held is not None and held != READY_POSITION
 
-    # 撤权后视觉处理继续运行，会逐帧更新保持目标。
+    # 撤权后视觉处理继续运行，会逐帧更新保持目标与 AI 记忆。
     assert not session._note_plc_arming(FakePLC(False, 1))
     for t in (1.1, 1.2, 1.3):
         tick(controller, observation(t, x=420, y=250, vy=0), mallet=held)
     assert controller._last_target is not None
+    session.runtime.ai._retrieving = True
+    session.runtime.ai._retrieve_step = 3
+    session.runtime.ai._striking = True
+    session.runtime.ai._goal_guard = True
 
-    # 重新授权：先清记忆，再从本帧观测重新建立目标
+    # 重新授权：先清 Rally 和 AI 记忆，再从本帧观测重新建立目标
     assert session._note_plc_arming(FakePLC(True, 2))
     assert controller._last_target is None
+    assert session.runtime.resets == 2
+    assert not (session.runtime.ai._retrieving or session.runtime.ai._retrieve_step
+                or session.runtime.ai._striking or session.runtime.ai._goal_guard)
     decision = tick(controller, observation(1.4, x=300, y=250, vy=0))
     assert decision.target is not None and decision.target != held
     assert not decision.held_target
@@ -428,14 +463,65 @@ def test_arm_generation_catches_disarm_blip_between_frames():
             self.armed = armed
             self.arm_generation = generation
 
+    class FakeRuntime:
+        def __init__(self):
+            self.resets = 0
+            self.ai = AirHockeyAI()
+            self.ai._striking = True
+
+        def _reset_ai_memory(self):
+            self.resets += 1
+            self.ai.reset()
+
     controller = RallyController()
     session = LiveSession.__new__(LiveSession)
     session.rally = controller
+    session.runtime = FakeRuntime()
     session._plc_armed = True
     session._plc_arm_generation = 0
     controller._last_target = (350.0, 350.0)
     assert session._note_plc_arming(FakePLC(True, 2))
     assert controller._last_target is None
+    assert session.runtime.resets == 1
+    assert not session.runtime.ai._striking
+
+
+def test_log_gate_change_ignores_active_lost_flicker_while_confirmed():
+    """漏检宽限期内 ACTIVE↔LOST 逐帧闪烁不该重复刷 [rally] 日志；确认态或轨迹 ID 变化仍记录。"""
+    session = LiveSession.__new__(LiveSession)
+    session._last_gate = None
+    lines = []
+
+    active = observation(1.0, x=300, y=700, vy=0, identity=1, confirmed=True)
+    active.rally = RallyController().update(active, now=1.0)
+    lost_but_confirmed = observation(1.01, x=300, y=700, vy=0, identity=1, hard=False, confirmed=True)
+    lost_but_confirmed.track = replace(lost_but_confirmed.track, state=TrackState.LOST)
+    lost_but_confirmed.rally = active.rally
+    unconfirmed = observation(1.02, x=300, y=700, vy=0, identity=1, hard=False, confirmed=False)
+    unconfirmed.rally = active.rally
+    new_id = observation(1.03, x=300, y=700, vy=0, identity=2, confirmed=True)
+    new_id.rally = active.rally
+
+    with patch("builtins.print", side_effect=lambda *args, **kwargs: lines.append(" ".join(map(str, args)))):
+        session._log_gate_change(active, active.frame, None, "ok", None)
+        session._log_gate_change(lost_but_confirmed, lost_but_confirmed.frame, None, "ok", None)
+        session._log_gate_change(active, active.frame, None, "ok", None)
+        assert len(lines) == 1
+        session._log_gate_change(unconfirmed, unconfirmed.frame, None, "ok", None)
+        assert len(lines) == 2
+        session._log_gate_change(new_id, new_id.frame, None, "ok", None)
+        assert len(lines) == 3
+
+
+def test_submit_rally_target_reuses_adapter_when_bounds_already_applied():
+    """adapter 已收敛到 plc.reachable_bounds 内时，不得每帧重复构造 PlcControlAdapter。"""
+    link = PLCLink("offline")
+    adapter = PlcControlAdapter(link.reachable_bounds)
+    result = observation(time.perf_counter(), x=350, y=350, vy=0)
+    tick(RallyController(), result)
+    with patch("air_hockey.app.live.PlcControlAdapter", side_effect=AssertionError("should not allocate")):
+        req = submit_rally_target(result, adapter, link, dry_run=True)
+    assert req is not None
 
 
 def test_occlusion_hold_is_published_after_track_deletion_and_expires():
@@ -575,7 +661,7 @@ def test_production_ai_defaults_midline_target_no_chatter():
 
 
 def test_state_dwell_keeps_lateral_target_updating():
-    """★ 回归：80ms 驻留只锁策略纵向位置，横向拦截点必须逐帧跟随最新 AI 目标。"""
+    """★ 回归：30ms 驻留仅保持 RallyState 显示/日志状态，目标坐标直接透传 AI 连续决策。"""
     ai = AirHockeyAI()
     controller = RallyController()
     first = tick(controller, observation(1.0, x=300.0, y=704.0, vx=0.0, vy=-300.0, ai=ai))
@@ -587,10 +673,10 @@ def test_state_dwell_keeps_lateral_target_updating():
         result = observation(t, x=x, y=519.0, vx=0.0, vy=-300.0, ai=ai)
         decision = tick(controller, result)
         assert decision.state == RallyState.DEFENDING
-        assert decision.target == (result.ai_decision.target_x, line_y), decision
+        assert decision.target == (result.ai_decision.target_x, result.ai_decision.target_y), decision
         xs.append(decision.target[0])
     assert xs[0] < xs[1] < xs[2]
-    # 驻留结束：X 连续（继续跟球横移），Y 才切到进攻策略
+    # 驻留结束：状态切到 ATTACKING，目标仍直接透传 AI 决策
     result = observation(1.035, x=500.0, y=519.0, vx=0.0, vy=-300.0, ai=ai)
     decision = tick(controller, result)
     assert decision.state == RallyState.ATTACKING
@@ -600,24 +686,24 @@ def test_state_dwell_keeps_lateral_target_updating():
 
 
 def test_state_dwell_fast_shot_keeps_lateral_intercept_updating():
-    """★ 回归：快速来球的驻留期内，守门线横向拦截点必须逐帧更新，不能冻在入线前的 X。"""
+    """★ 回归：快速来球的驻留期内仅保持 RallyState，X/Y 目标均直接透传 AI 决策。"""
     ai = AirHockeyAI()
     controller = RallyController()
     first = tick(controller, observation(1.0, x=300.0, y=704.0, vx=0.0, vy=-900.0, ai=ai))
     assert first.state == RallyState.DEFENDING
-    line_y = first.target[1]
     xs = []
     for t, vx in ((1.008, -30.0), (1.016, -60.0), (1.024, -90.0)):
         result = observation(t, x=300.0, y=500.0, vx=vx, vy=-900.0, ai=ai)
         decision = tick(controller, result)
         assert decision.state == RallyState.DEFENDING
-        assert decision.target == (result.ai_decision.target_x, line_y), decision
+        assert decision.target == (result.ai_decision.target_x, result.ai_decision.target_y), decision
         xs.append(decision.target[0])
     assert len(set(round(x, 3) for x in xs)) == 3
     assert xs[0] > xs[1] > xs[2]
     result = observation(1.035, x=300.0, y=490.0, vx=-120.0, vy=-900.0, ai=ai)
     decision = tick(controller, result)
     assert decision.state == RallyState.ATTACKING
+    assert decision.target == (result.ai_decision.target_x, result.ai_decision.target_y)
     assert abs(decision.target[0] - xs[-1]) < 40.0
 
 

@@ -53,7 +53,13 @@ def render_preview(result: VisionResult, table_roi: Sequence[int], camera_geomet
         cv2.circle(output, center, size(result.detection.radius), COLOR_PUCK, size(2), cv2.LINE_AA)
         cv2.circle(output, center, size(3), COLOR_PUCK, -1, cv2.LINE_AA)
 
-    if result.track is not None:
+    stone = result.curling_state
+    if stone is not None:
+        start_px, start_py = camera_geometry.table_to_raw(stone.x, stone.y)
+        end_px, end_py = camera_geometry.table_to_raw(stone.x + stone.vx * 0.1, stone.y + stone.vy * 0.1)
+        cv2.arrowedLine(output, point(start_px, start_py), point(end_px, end_py),
+                        COLOR_PUCK, size(2), cv2.LINE_AA, tipLength=0.2)
+    elif result.track is not None:
         center = point(result.track.center_x, result.track.center_y)
         end = point(result.track.center_x + result.track.vx * 0.1, result.track.center_y + result.track.vy * 0.1)
         cv2.arrowedLine(output, center, end, COLOR_PUCK, size(2), cv2.LINE_AA, tipLength=0.2)

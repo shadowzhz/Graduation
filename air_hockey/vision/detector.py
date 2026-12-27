@@ -79,6 +79,7 @@ class StoneDetector:
 
     def detect_candidates(self, frame, dynamic_roi=None):
         """跑一遍检测管线，返回按原 (score, area) 稳定降序排序的 CurlingState 候选列表。"""
+        # 如果上一帧检测到了球，就传一个局部小窗口把图裁小，不用算全图，减轻负担
         current_roi = dynamic_roi if dynamic_roi is not None else self.roi
 
         cropped, offset_x, offset_y = crop_roi(frame.image, current_roi)       # 将图像按 current_roi 处理

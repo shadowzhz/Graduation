@@ -36,14 +36,24 @@ def _family(available, *names):
     return next((name for name in names if name in available), "TkDefaultFont")
 
 
-def encode_preview_ppm(result, table_roi, camera_geometry, brightness_gain=1.0):
-    """将最新 VisionResult 渲染并编码为 Tk 可显示的 PPM 原始像素。"""
+def render_preview_frame(result, table_roi, camera_geometry, brightness_gain=1.0):
+    """将最新 VisionResult 渲染为 640px 宽的 BGR 预览帧。"""
     small = render_preview(result, table_roi, camera_geometry, DISPLAY_WIDTH)
     if brightness_gain != 1.0:
         cv2.convertScaleAbs(small, small, alpha=brightness_gain)
-    rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+    return small
+
+
+def bgr_to_ppm(frame_bgr):
+    """将 BGR 图像编码为 Tk 可显示的 PPM 原始像素字节。"""
+    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
     h, w = rgb.shape[:2]
     return f"P6 {w} {h} 255\n".encode() + rgb.tobytes()
+
+
+def encode_preview_ppm(result, table_roi, camera_geometry, brightness_gain=1.0):
+    """将最新 VisionResult 渲染并编码为 Tk 可显示的 PPM 原始像素。"""
+    return bgr_to_ppm(render_preview_frame(result, table_roi, camera_geometry, brightness_gain))
 
 
 class PreviewBrightness:

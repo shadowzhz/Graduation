@@ -178,3 +178,24 @@ def test_render_batch_trajectory_matches_pointwise_exact_pixels():
         pointwise = render_preview(result, table_roi, pw_geom, width)
         diff = np.max(np.abs(batch.astype(int) - pointwise.astype(int)))
         assert diff == 0, f"Expected pixel diff 0 at width {width}, got {diff}"
+
+
+def test_render_velocity_arrow_uses_kalman_state_over_lagged_track():
+    """同时存在 track 与 curling_state 时，预览速度箭头必须画卡尔曼速度（经 table_to_raw），而非滞后的 track.vx/vy。"""
+    img = np.zeros((400, 600, 3), dtype=np.uint8)
+    frame = Frame(image=img, timestamp=1.0, sequence=1)
+    track = Track(
+        track_id=1, center_x=200.0, center_y=200.0, radius=10.0,
+        vx=-1000.0, vy=0.0, last_timestamp=1.0, state=TrackState.ACTIVE,
+    )
+    stone = CurlingState(x=100.0, y=150.0, vx=1000.0, vy=0.0, timestamp=1.0)
+    result = VisionResult(frame=frame, track=track, curling_state=stone)
+    geometry = MockGeometry(offset_x=100.0, offset_y=50.0)
+
+    output = render_preview(result, (0, 0, 600, 400), geometry, 600)
+
+    # 起点应为 table_to_raw(100, 150) = (200, 200)，终点指向右侧 (300, 200) 而非左侧 (100, 200)
+    assert (100.0, 150.0) in geometry.calls
+    assert (200.0, 150.0) in geometry.calls
+    assert np.any(output[198:203, 250:290] != 0)
+    assert not np.any(output[198:203, 110:150] != 0)
