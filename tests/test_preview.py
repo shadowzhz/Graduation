@@ -158,11 +158,34 @@ def test_diagnostics_summarize_captures_all_axis_and_limit_error_codes():
         folder = Path(temporary)
         (folder / "terminal.log").write_text(
             "10.0 [PLC] 运动撤销快照: kin=0 轴码 X=16#800C(32780) Y=16#0000(0)\n"
-            "10.1 [PLC] 轴故障码变化: physical=(20.445,-74.040) 轴码 X=16#8004(32772) Y=16#0000(0)\n",
+            "10.1 [PLC] 轴故障码变化: physical=(20.445,-74.040) 轴码 X=16#8004(32772) Y=16#0000(0)\n"
+            "10.2 [PLC] 轴故障码变化: physical=(98.430,-75.337) 轴码 X=16#8001(32769) Y=16#0000(0)\n",
             encoding="utf-8",
         )
         _summarize(folder, None, {"perf_counter": 0.0}, 0)
         summary = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
         assert summary["motion_revocations"] == 1
-        assert summary["axis_error_codes"] == {"X 16#800C": 1, "X 16#8004": 1}
+        assert summary["axis_error_codes"] == {"X 16#800C": 1, "X 16#8004": 1, "X 16#8001": 1}
         assert summary["limit_error_codes"] == {"X 16#8004": 1}
+
+
+def test_plc_status_text_distinguishes_axes_ready_and_heartbeat():
+    from types import SimpleNamespace
+    from air_hockey.app.live import plc_status_text
+    from air_hockey.control.feedback import PLCFeedback
+
+    plc = SimpleNamespace(connected=True, armed=False)
+    base = dict(stamp=10.0, valid=True, x_en=True, y_en=True, axes_ready=True,
+                plc_echo_ok=True, comm_lost=False, motion_mode="single")
+
+    text, (_, safe) = plc_status_text(plc, PLCFeedback(**{**base, "axes_ready": False}), 10.01)
+    assert not safe
+    assert "轴未就绪：禁止运动" in text and "心跳" not in text
+
+    text, (_, safe) = plc_status_text(plc, PLCFeedback(**{**base, "plc_echo_ok": False}), 10.01)
+    assert not safe
+    assert "心跳回声超时：禁止运动" in text and "轴未就绪" not in text
+
+    text, (_, safe) = plc_status_text(plc, PLCFeedback(**{**base, "comm_lost": True, "axes_ready": False}), 10.01)
+    assert not safe
+    assert "通信丢失 / 轴未就绪：禁止运动" in text

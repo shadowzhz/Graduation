@@ -73,7 +73,8 @@ def _summarize(folder, perf_path, start, exit_code):
                     continue
                 key = f"{axis} 16#{code}"
                 axis_codes[key] += 1
-                if code in ("8001", "8002", "8003", "8004"):
+                # 16#8001 是 MC 指令的通用 TO 报警封装码，不代表限位故障
+                if code in ("8002", "8003", "8004"):
                     limit_codes[key] += 1
             if "[PLC]" in line or "Traceback" in line or "[diag]" in line:
                 events.append(line.rstrip())

@@ -111,7 +111,14 @@ def plc_status_text(plc, feedback, now, *, dry_run=False):
             parts.append("停止位=1")
         text += " | PLC " + " / ".join(parts) + "：禁止运动"
     elif not feedback.axes_ready or not feedback.plc_echo_ok or feedback.comm_lost:
-        text += " | PLC 轴未就绪或心跳异常：禁止运动"
+        reasons = []
+        if feedback.comm_lost:
+            reasons.append("通信丢失")
+        if not feedback.plc_echo_ok:
+            reasons.append("心跳回声超时")
+        if not feedback.axes_ready:
+            reasons.append("轴未就绪")
+        text += f" | PLC {' / '.join(reasons)}：禁止运动"
     elif dry_run:
         text += " | PLC 联机预演，写心跳，不下发目标"
     elif feedback.motion_mode not in ("single", "linear"):
