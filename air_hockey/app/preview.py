@@ -158,6 +158,7 @@ class VisionWindow:
         self._shared = None
         self._plc = None
         self._axis_buttons = {}
+        self._shown_axis_enabled = {}
         self._mode_button = None
         self._shown_mode = None
 
@@ -212,8 +213,9 @@ class VisionWindow:
                 group, f"使能 · {axis}", lambda a=axis: self._toggle_axis(a))
             self._button(group, f"回零 · {name}", lambda a=axis: self._home_axis(a))
             self._button(group, "复位", lambda a=axis: self._reset_axis(a))
-        for key, command in (("e", link.enable_axes), ("h", link.home_axes),
-                             ("c", link.axes_reset), ("k", self._toggle_cylinder),
+        for key, command in (("e", link.enable_axes), ("d", link.disable_axes),
+                             ("h", link.home_axes), ("c", link.axes_reset),
+                             ("k", self._toggle_cylinder),
                              ("m", self._toggle_motion_mode), ("M", self._toggle_motion_mode)):
             self.root.bind(key, lambda _event, callback=command: callback())
         # 小写 = 单轴使能/撤销，大写（Shift）= 单轴回零
@@ -343,7 +345,15 @@ class VisionWindow:
         if plc is None:
             return
         if self._plc is not None:
-            self._update_mode_button(self._plc.feedback.motion_mode)
+            fb = self._plc.feedback
+            self._update_mode_button(fb.motion_mode)
+            if fb.valid:
+                for axis, active in (("x", fb.x_en or fb.x_en_cmd), ("y", fb.y_en or fb.y_en_cmd)):
+                    if self._shown_axis_enabled.get(axis) != active:
+                        button = self._axis_buttons.get(axis)
+                        if button is not None:
+                            button.config(text=f"撤销 · {axis}" if active else f"使能 · {axis}")
+                        self._shown_axis_enabled[axis] = active
         text, (armed, safe) = plc
         self._armed.configure(fg=OK if armed else MUTED)
         self._safe.configure(fg=OK if safe else BAD)

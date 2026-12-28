@@ -372,7 +372,10 @@ class PLCInterface:
         try:
             db1, db18 = self._read_db_blocks(((DB_MOTION, STATUS_READ_START, STATUS_READ_SIZE),
                                               (DB_COMM, COMM_READ_START, COMM_READ_SIZE)))
-            status, comm, group = db1[MOTION_STATUS_BYTE], db18[COMM_BYTE], db1[GROUP_CTRL_BYTE]
+            cmd, status, comm, group = (
+                db1[MOTION_CMD_BYTE], db1[MOTION_STATUS_BYTE],
+                db18[COMM_BYTE], db1[GROUP_CTRL_BYTE],
+            )
 
             def word(offset):
                 # 按无符号读，16#8001 这类码才和 TIA 显示一致
@@ -392,6 +395,8 @@ class PLCInterface:
 
             return {
                 "x_en": bool(status & 0x04), "y_en": bool(status & 0x08),
+                "x_en_cmd": bool(cmd & (1 << AXIS_ENABLE_BITS["x"])),
+                "y_en_cmd": bool(cmd & (1 << AXIS_ENABLE_BITS["y"])),
                 "x_pos": struct.unpack_from(">d", db1, X_POS_OFFSET)[0],
                 "y_pos": struct.unpack_from(">d", db1, Y_POS_OFFSET)[0],
                 "x_err": bool(comm & (1 << COMM_X_ERR_BIT)),

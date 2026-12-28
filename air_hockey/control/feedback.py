@@ -18,6 +18,8 @@ class PLCFeedback:
     vy: float = 0.0
     x_en: bool = False
     y_en: bool = False
+    x_en_cmd: bool = False
+    y_en_cmd: bool = False
     x_err: bool = False
     y_err: bool = False
     # 下面可为 None 的字段：None = 还没有有效反馈。

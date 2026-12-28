@@ -287,6 +287,9 @@ class PLCLink:
     def enable_axes(self):
         return self._run_on_worker("使能", self._enable_on_worker)
 
+    def disable_axes(self):
+        return self._queue_disarmed_command("撤销使能", self._client.disable_axes)
+
     # ---- 单轴操作：某个轴报故障 / 撞限位后只撤下那个轴，或单独回零 / 复位 ----
     # 单轴使能也会请求授权，_motion_safe 要求 x_en 和 y_en 同时为真。
     def set_axis_enable(self, axis, enabled):
@@ -317,12 +320,13 @@ class PLCLink:
         return True
 
     def toggle_axis_enable(self, axis):
-        """按当前反馈状态取反。返回 (是否已发出, 切换后的期望状态)。"""
+        """按当前命令位或反馈位取反：即使轴掉使能（反馈=False）但命令位仍卡在 True，也能拉低撤销。"""
         axis = str(axis).lower()
         if axis not in AXIS_NAMES:
             return False, None
         feedback = self.feedback
-        currently = feedback.x_en if axis == "x" else feedback.y_en
+        currently = ((feedback.x_en or feedback.x_en_cmd) if axis == "x"
+                     else (feedback.y_en or feedback.y_en_cmd))
         wanted = not bool(currently)
         return self.set_axis_enable(axis, wanted), wanted
 
@@ -482,6 +486,8 @@ class PLCLink:
             self._feedback = PLCFeedback(
                 stamp=sampled_at, valid=True, x=x, y=y, vx=vx, vy=vy,
                 x_en=status["x_en"], y_en=status["y_en"],
+                x_en_cmd=bool(status.get("x_en_cmd", False)),
+                y_en_cmd=bool(status.get("y_en_cmd", False)),
                 x_err=status["x_err"], y_err=status["y_err"],
                 x_errid=status["x_errid"], y_errid=status["y_errid"],
                 mc_error=status["mc_error"], mc_errid=status["mc_errid"],

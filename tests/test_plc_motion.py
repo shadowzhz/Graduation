@@ -1317,3 +1317,28 @@ def test_project22_wire_layout_and_feedback():
         assert client.read_status_and_position()["seq_ack"] == 12345
     finally:
         client.disconnect()
+
+
+@memory_binding()
+def test_toggle_axis_enable_can_disable_when_cmd_stuck_true_and_fb_false():
+    """轴掉使能后 DB1.0.6/7 仍为 True 而反馈为 False 时，toggle_axis_enable 与 disable_axes 必须能拉低命令位。"""
+    plc = MemoryPLC()
+    link = PLCLink("127.0.0.1", period=0.005, client_factory=lambda *_: plc)
+    link.start()
+    try:
+        assert until(lambda: link.connected and link.feedback.valid)
+        # 模拟轴掉使能：DB1.0.6/7 命令位仍为 1，但 DB1.1.2/3 使能反馈已为 0
+        plc.transport.db[1][0] |= (1 << 6) | (1 << 7)
+        plc.transport.db[1][1] &= ~(0x04 | 0x08)
+        assert until(lambda: link.feedback.x_en_cmd and link.feedback.y_en_cmd
+                     and not link.feedback.x_en and not link.feedback.y_en)
+
+        sent, wanted = link.toggle_axis_enable("x")
+        assert sent and wanted is False
+        assert until(lambda: not (plc.transport.db[1][0] & (1 << 6)))
+        assert plc.transport.db[1][0] & (1 << 7)
+
+        assert link.disable_axes()
+        assert until(lambda: not (plc.transport.db[1][0] & ((1 << 6) | (1 << 7))))
+    finally:
+        assert link.stop(timeout=2.0)
