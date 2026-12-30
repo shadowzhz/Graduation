@@ -19,6 +19,13 @@ class LatencySamples:
         with self._lock:
             self._values.setdefault(stage, deque(maxlen=self.window)).append(float(elapsed_ms))
 
+    def add_many(self, items):
+        with self._lock:
+            for stage, elapsed_ms in items:
+                if elapsed_ms is None:
+                    continue
+                self._values.setdefault(stage, deque(maxlen=self.window)).append(float(elapsed_ms))
+
     @staticmethod
     def distribution(values):
         if not values:

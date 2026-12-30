@@ -110,27 +110,101 @@ class KalmanFilter:
         previous_measurement_timestamp = self._last_measurement_timestamp
         self._advance(dt)
 
-        H = self._measurement_matrix()
-        Ht = H.T
-        R = np.eye(_MEASUREMENT_DIM) * self.measurement_noise**2
-        innovation = measurement - H @ self._x
-        S = H @ self._P @ Ht + R
-        if (self.maneuver_gate is not None and dt > 0.0 and previous_measurement is not None
-                and float(innovation @ np.linalg.solve(S, innovation)) > self.maneuver_gate):
-            # 从上一次原始观测重新起步（速度未知），本次观测照常更新：
-            # 等价于从最近两次观测重新开始最小二乘拟合，触发这一帧就有新速度。
-            # 不用滤波后的位置 —— 它在机动后已滞后几帧，两点差分会严重高估速度。
-            # 时间必须用两次真实观测的间隔：_last_timestamp 可能已被 predict 推进，
-            # 用它会把位移除以最后一个预测帧到现在的短间隔，速度被放大数倍。
-            measurement_dt = min(max(timestamp - previous_measurement_timestamp, 0.0), _MAX_DT)
-            self._initialize(previous_measurement, previous_measurement_timestamp)
-            self._friction_started = False
-            self._advance(measurement_dt)
-            innovation = measurement - H @ self._x
-            S = H @ self._P @ Ht + R
-        gain = self._P @ Ht @ np.linalg.inv(S)
-        self._x = self._x + gain @ innovation
-        self._P = (np.eye(_STATE_DIM) - gain @ H) @ self._P
+        mx, my = float(x), float(y)
+        r = self.measurement_noise * self.measurement_noise
+        X = self._x
+        P = self._P
+        x0, x1, x2, x3 = float(X[0]), float(X[1]), float(X[2]), float(X[3])
+        p00, p01, p02, p03 = float(P[0, 0]), float(P[0, 1]), float(P[0, 2]), float(P[0, 3])
+        p10, p11, p12, p13 = float(P[1, 0]), float(P[1, 1]), float(P[1, 2]), float(P[1, 3])
+        p20, p21, p22, p23 = float(P[2, 0]), float(P[2, 1]), float(P[2, 2]), float(P[2, 3])
+        p30, p31, p32, p33 = float(P[3, 0]), float(P[3, 1]), float(P[3, 2]), float(P[3, 3])
+
+        y0 = mx - x0
+        y1 = my - x1
+        s00 = p00 + r
+        s01 = p01
+        s10 = p10
+        s11 = p11 + r
+        det = s00 * s11 - s01 * s10
+        is00 = s11 / det
+        is01 = -s01 / det
+        is10 = -s10 / det
+        is11 = s00 / det
+
+        if self.maneuver_gate is not None and dt > 0.0 and previous_measurement is not None:
+            nis = y0 * (is00 * y0 + is01 * y1) + y1 * (is10 * y0 + is11 * y1)
+            if nis > self.maneuver_gate:
+                # 从上一次原始观测重新起步（速度未知），本次观测照常更新：
+                # 等价于从最近两次观测重新开始最小二乘拟合，触发这一帧就有新速度。
+                # 不用滤波后的位置 —— 它在机动后已滞后几帧，两点差分会严重高估速度。
+                # 时间必须用两次真实观测的间隔：_last_timestamp 可能已被 predict 推进，
+                # 用它会把位移除以最后一个预测帧到现在的短间隔，速度被放大数倍。
+                measurement_dt = min(max(timestamp - previous_measurement_timestamp, 0.0), _MAX_DT)
+                self._initialize(previous_measurement, previous_measurement_timestamp)
+                self._friction_started = False
+                self._advance(measurement_dt)
+                X = self._x
+                P = self._P
+                x0, x1, x2, x3 = float(X[0]), float(X[1]), float(X[2]), float(X[3])
+                p00, p01, p02, p03 = float(P[0, 0]), float(P[0, 1]), float(P[0, 2]), float(P[0, 3])
+                p10, p11, p12, p13 = float(P[1, 0]), float(P[1, 1]), float(P[1, 2]), float(P[1, 3])
+                p20, p21, p22, p23 = float(P[2, 0]), float(P[2, 1]), float(P[2, 2]), float(P[2, 3])
+                p30, p31, p32, p33 = float(P[3, 0]), float(P[3, 1]), float(P[3, 2]), float(P[3, 3])
+                y0 = mx - x0
+                y1 = my - x1
+                s00 = p00 + r
+                s01 = p01
+                s10 = p10
+                s11 = p11 + r
+                det = s00 * s11 - s01 * s10
+                is00 = s11 / det
+                is01 = -s01 / det
+                is10 = -s10 / det
+                is11 = s00 / det
+
+        k00 = p00 * is00 + p01 * is10
+        k01 = p00 * is01 + p01 * is11
+        k10 = p10 * is00 + p11 * is10
+        k11 = p10 * is01 + p11 * is11
+        k20 = p20 * is00 + p21 * is10
+        k21 = p20 * is01 + p21 * is11
+        k30 = p30 * is00 + p31 * is10
+        k31 = p30 * is01 + p31 * is11
+
+        self._x = np.array([
+            x0 + k00 * y0 + k01 * y1,
+            x1 + k10 * y0 + k11 * y1,
+            x2 + k20 * y0 + k21 * y1,
+            x3 + k30 * y0 + k31 * y1,
+        ])
+        # Always bind a fresh matrix instead of writing in-place, in case callers alias _P across filters.
+        self._P = np.array([
+            [
+                p00 - (k00 * p00 + k01 * p10),
+                p01 - (k00 * p01 + k01 * p11),
+                p02 - (k00 * p02 + k01 * p12),
+                p03 - (k00 * p03 + k01 * p13),
+            ],
+            [
+                p10 - (k10 * p00 + k11 * p10),
+                p11 - (k10 * p01 + k11 * p11),
+                p12 - (k10 * p02 + k11 * p12),
+                p13 - (k10 * p03 + k11 * p13),
+            ],
+            [
+                p20 - (k20 * p00 + k21 * p10),
+                p21 - (k20 * p01 + k21 * p11),
+                p22 - (k20 * p02 + k21 * p12),
+                p23 - (k20 * p03 + k21 * p13),
+            ],
+            [
+                p30 - (k30 * p00 + k31 * p10),
+                p31 - (k30 * p01 + k31 * p11),
+                p32 - (k30 * p02 + k31 * p12),
+                p33 - (k30 * p03 + k31 * p13),
+            ],
+        ])
 
         self._last_timestamp = timestamp
         self._last_measurement = measurement
@@ -162,35 +236,21 @@ class KalmanFilter:
         if self.motion_model == "collision_aware" and self._friction_started and dt > 0.0:
             self._advance_walls(dt)
             return
+        variance = self.acceleration_noise * self.acceleration_noise
         if self.motion_model in ("friction", "collision_aware") and self._friction_started:
             vx, vy = float(self._x[2]), float(self._x[3])
-            jacobian = self._friction_velocity_jacobian(vx, vy, dt)
+            j00, j01, j10, j11 = self._friction_velocity_jacobian_scalars(vx, vy, dt)
             next_vx, next_vy = apply_friction_velocity(vx, vy, dt)
-            transition = np.array(
-                [
-                    [1.0, 0.0, dt, 0.0],
-                    [0.0, 1.0, 0.0, dt],
-                    [0.0, 0.0, jacobian[0, 0], jacobian[0, 1]],
-                    [0.0, 0.0, jacobian[1, 0], jacobian[1, 1]],
-                ]
-            )
             self._x[0] += vx * dt
             self._x[1] += vy * dt
             self._x[2] = next_vx
             self._x[3] = next_vy
-            self._P = transition @ self._P @ transition.T + self._process_noise(dt)
+            self._P = self._propagate_friction_covariance(self._P, dt, j00, j01, j10, j11, variance)
             return
 
-        transition = np.array(
-            [
-                [1.0, 0.0, dt, 0.0],
-                [0.0, 1.0, 0.0, dt],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ]
-        )
-        self._x = transition @ self._x
-        self._P = transition @ self._P @ transition.T + self._process_noise(dt)
+        x0, x1, x2, x3 = float(self._x[0]), float(self._x[1]), float(self._x[2]), float(self._x[3])
+        self._x = np.array([x0 + dt * x2, x1 + dt * x3, x2, x3])
+        self._P = self._propagate_cv_covariance(self._P, dt, variance)
         if self.motion_model in ("friction", "collision_aware") and dt > 0.0:
             # 首个位置差用来估算未知初速度，再启用摩擦模型。
             self._friction_started = True
@@ -212,6 +272,15 @@ class KalmanFilter:
             )
             if hit_y:
                 vx *= core.WALL_TANGENT_RETENTION
+        next_vx, next_vy = apply_friction_velocity(vx, vy, dt)
+        if not hit_x and not hit_y and next_x == x and next_y == y:
+            # Use the exact same propagation path as friction mode for bit-equal _P without wall contact.
+            j00, j01, j10, j11 = self._friction_velocity_jacobian_scalars(vx, vy, dt)
+            self._x[:] = next_x, next_y, next_vx, next_vy
+            self._P = self._propagate_friction_covariance(
+                self._P, dt, j00, j01, j10, j11, self.acceleration_noise * self.acceleration_noise
+            )
+            return
         transition = np.array(
             [[1.0, 0.0, dt, 0.0], [0.0, 1.0, 0.0, dt],
              [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
@@ -228,24 +297,94 @@ class KalmanFilter:
             transition[3, 3] *= -core.WALL_RESTITUTION
             transition[2, 2] *= core.WALL_TANGENT_RETENTION
         transition[2:, :] = self._friction_velocity_jacobian(vx, vy, dt) @ transition[2:, :]
-        next_vx, next_vy = apply_friction_velocity(vx, vy, dt)
         self._x[:] = next_x, next_y, next_vx, next_vy
         self._P = transition @ self._P @ transition.T + self._process_noise(dt)
 
     @staticmethod
-    def _friction_velocity_jacobian(vx: float, vy: float, dt: float) -> np.ndarray:
+    def _propagate_cv_covariance(P: np.ndarray, dt: float, variance: float) -> np.ndarray:
+        p00, p01, p02, p03 = float(P[0, 0]), float(P[0, 1]), float(P[0, 2]), float(P[0, 3])
+        p10, p11, p12, p13 = float(P[1, 0]), float(P[1, 1]), float(P[1, 2]), float(P[1, 3])
+        p20, p21, p22, p23 = float(P[2, 0]), float(P[2, 1]), float(P[2, 2]), float(P[2, 3])
+        p30, p31, p32, p33 = float(P[3, 0]), float(P[3, 1]), float(P[3, 2]), float(P[3, 3])
+
+        a00 = p00 + dt * p20
+        a01 = p01 + dt * p21
+        a02 = p02 + dt * p22
+        a03 = p03 + dt * p23
+        a10 = p10 + dt * p30
+        a11 = p11 + dt * p31
+        a12 = p12 + dt * p32
+        a13 = p13 + dt * p33
+
+        dt2 = dt * dt
+        dt3 = dt2 * dt
+        dt4 = dt2 * dt2
+        q_pp = variance * (dt4 / 4.0)
+        q_pv = variance * (dt3 / 2.0)
+        q_vv = variance * dt2
+
+        return np.array([
+            [a00 + dt * a02 + q_pp, a01 + dt * a03,        a02 + q_pv,  a03],
+            [a10 + dt * a12,        a11 + dt * a13 + q_pp, a12,         a13 + q_pv],
+            [p20 + dt * p22 + q_pv, p21 + dt * p23,        p22 + q_vv,  p23],
+            [p30 + dt * p32,        p31 + dt * p33 + q_pv, p32,         p33 + q_vv],
+        ])
+
+    @staticmethod
+    def _propagate_friction_covariance(
+        P: np.ndarray, dt: float, j00: float, j01: float, j10: float, j11: float, variance: float
+    ) -> np.ndarray:
+        p00, p01, p02, p03 = float(P[0, 0]), float(P[0, 1]), float(P[0, 2]), float(P[0, 3])
+        p10, p11, p12, p13 = float(P[1, 0]), float(P[1, 1]), float(P[1, 2]), float(P[1, 3])
+        p20, p21, p22, p23 = float(P[2, 0]), float(P[2, 1]), float(P[2, 2]), float(P[2, 3])
+        p30, p31, p32, p33 = float(P[3, 0]), float(P[3, 1]), float(P[3, 2]), float(P[3, 3])
+
+        a00 = p00 + dt * p20
+        a01 = p01 + dt * p21
+        a02 = p02 + dt * p22
+        a03 = p03 + dt * p23
+        a10 = p10 + dt * p30
+        a11 = p11 + dt * p31
+        a12 = p12 + dt * p32
+        a13 = p13 + dt * p33
+        a20 = j00 * p20 + j01 * p30
+        a21 = j00 * p21 + j01 * p31
+        a22 = j00 * p22 + j01 * p32
+        a23 = j00 * p23 + j01 * p33
+        a30 = j10 * p20 + j11 * p30
+        a31 = j10 * p21 + j11 * p31
+        a32 = j10 * p22 + j11 * p32
+        a33 = j10 * p23 + j11 * p33
+
+        dt2 = dt * dt
+        dt3 = dt2 * dt
+        dt4 = dt2 * dt2
+        q_pp = variance * (dt4 / 4.0)
+        q_pv = variance * (dt3 / 2.0)
+        q_vv = variance * dt2
+
+        return np.array([
+            [a00 + dt * a02 + q_pp, a01 + dt * a03,        j00 * a02 + j01 * a03 + q_pv, j10 * a02 + j11 * a03],
+            [a10 + dt * a12,        a11 + dt * a13 + q_pp, j00 * a12 + j01 * a13,        j10 * a12 + j11 * a13 + q_pv],
+            [a20 + dt * a22 + q_pv, a21 + dt * a23,        j00 * a22 + j01 * a23 + q_vv, j10 * a22 + j11 * a23],
+            [a30 + dt * a32,        a31 + dt * a33 + q_pv, j00 * a32 + j01 * a33,        j10 * a32 + j11 * a33 + q_vv],
+        ])
+
+    @staticmethod
+    def _friction_velocity_jacobian_scalars(vx: float, vy: float, dt: float) -> tuple[float, float, float, float]:
         speed = math.hypot(vx, vy)
         deceleration = core.STONE_FRICTION_DECELERATION * dt
         if speed <= 1e-9 or speed - deceleration <= 1e-9:
-            return np.zeros((2, 2))
+            return 0.0, 0.0, 0.0, 0.0
         scale = 1.0 - deceleration / speed
         radial = deceleration / (speed * speed * speed)
-        return np.array(
-            [
-                [scale + radial * vx * vx, radial * vx * vy],
-                [radial * vx * vy, scale + radial * vy * vy],
-            ]
-        )
+        j01 = radial * vx * vy
+        return scale + radial * vx * vx, j01, j01, scale + radial * vy * vy
+
+    @staticmethod
+    def _friction_velocity_jacobian(vx: float, vy: float, dt: float) -> np.ndarray:
+        j00, j01, j10, j11 = KalmanFilter._friction_velocity_jacobian_scalars(vx, vy, dt)
+        return np.array([[j00, j01], [j10, j11]])
 
     def _process_noise(self, dt: float) -> np.ndarray:
         variance = self.acceleration_noise**2

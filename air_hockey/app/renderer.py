@@ -54,9 +54,35 @@ def render_preview(result: VisionResult, table_roi: Sequence[int], camera_geomet
         cv2.circle(output, center, size(3), COLOR_PUCK, -1, cv2.LINE_AA)
 
     stone = result.curling_state
+    prediction = result.prediction
+    target = result.rally.target if result.rally is not None else None
+
+    table_points = []
+    stone_slice = None
     if stone is not None:
-        start_px, start_py = camera_geometry.table_to_raw(stone.x, stone.y)
-        end_px, end_py = camera_geometry.table_to_raw(stone.x + stone.vx * 0.1, stone.y + stone.vy * 0.1)
+        stone_slice = (len(table_points), len(table_points) + 2)
+        table_points.append((stone.x, stone.y))
+        table_points.append((stone.x + stone.vx * 0.1, stone.y + stone.vy * 0.1))
+
+    traj_slice = None
+    endpoint_index = None
+    if prediction is not None:
+        if len(prediction.trajectory) > 1:
+            traj_slice = (len(table_points), len(table_points) + len(prediction.trajectory))
+            table_points.extend(prediction.trajectory)
+        endpoint_index = len(table_points)
+        table_points.append(prediction.endpoint)
+
+    target_index = None
+    if target is not None:
+        target_index = len(table_points)
+        table_points.append((target[0], target[1]))
+
+    raw_points = camera_geometry.table_to_raw_batch(table_points) if table_points else ()
+
+    if stone_slice is not None:
+        start_px, start_py = raw_points[stone_slice[0]]
+        end_px, end_py = raw_points[stone_slice[0] + 1]
         cv2.arrowedLine(output, point(start_px, start_py), point(end_px, end_py),
                         COLOR_PUCK, size(2), cv2.LINE_AA, tipLength=0.2)
     elif result.track is not None:
@@ -64,22 +90,20 @@ def render_preview(result: VisionResult, table_roi: Sequence[int], camera_geomet
         end = point(result.track.center_x + result.track.vx * 0.1, result.track.center_y + result.track.vy * 0.1)
         cv2.arrowedLine(output, center, end, COLOR_PUCK, size(2), cv2.LINE_AA, tipLength=0.2)
 
-    prediction = result.prediction
     if prediction is not None:
-        if len(prediction.trajectory) > 1:
-            pixel_trajectory = camera_geometry.table_to_raw_batch(prediction.trajectory)
+        if traj_slice is not None:
+            pixel_trajectory = raw_points[traj_slice[0]:traj_slice[1]]
             for i in range(len(pixel_trajectory) - 1):
                 cv2.line(output, point(*pixel_trajectory[i]), point(*pixel_trajectory[i + 1]),
                          COLOR_PUCK, size(1), cv2.LINE_AA)
             for px, py in pixel_trajectory[1:]:
                 cv2.circle(output, point(px, py), size(3), COLOR_PUCK, -1, cv2.LINE_AA)
         # 预测终点：空心圆，与 AI 目标的十字区分
-        end_px, end_py = camera_geometry.table_to_raw(*prediction.endpoint)
+        end_px, end_py = raw_points[endpoint_index]
         cv2.circle(output, point(end_px, end_py), size(10), COLOR_PUCK, size(2), cv2.LINE_AA)
 
-    target = result.rally.target if result.rally is not None else None
-    if target is not None:
-        tx, ty = camera_geometry.table_to_raw(target[0], target[1])
+    if target_index is not None:
+        tx, ty = raw_points[target_index]
         center = point(tx, ty)
         cv2.circle(output, center, size(18), COLOR_TARGET, size(2), cv2.LINE_AA)
         cv2.drawMarker(output, center, COLOR_TARGET, cv2.MARKER_CROSS, size(24), size(2))

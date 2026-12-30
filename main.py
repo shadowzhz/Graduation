@@ -38,7 +38,7 @@ from air_hockey.control.limits import (
 )
 
 
-def run_game(plc_ip=None, plc_rate=30.0, diagnostics_dir=None, diagnostics_video=True):
+def run_game(plc_ip=None, plc_rate=30.0, diagnostics_dir=None, diagnostics_video=False):
     """启动仿真子进程，显式设置 cwd 避免相对路径资源加载报错。"""
     command = [sys.executable, str(SIM_ROOT / "game.py")]
     if plc_ip:
@@ -105,12 +105,18 @@ def build_parser():
     parser.add_argument("--lower", type=int, nargs=3, default=(170, 100, 80), metavar=("C1", "C2", "C3"))
     parser.add_argument("--upper", type=int, nargs=3, default=(10, 255, 255), metavar=("C1", "C2", "C3"))
     parser.add_argument("--diagnostics", action="store_true",
-                        help="自动保存运行日志、逐帧数据、性能汇总和项目窗口录像")
+                        help="自动保存运行日志和性能汇总（默认不录逐帧数据与录像）")
     parser.add_argument("--no-diagnostics", dest="diagnostics", action="store_false",
                         help="关闭本次自动记录")
+    parser.add_argument("--diagnostics-record", dest="diagnostics_record", action="store_true",
+                        help="开启自动逐帧数据记录（vision.json）")
+    parser.add_argument("--no-diagnostics-record", dest="diagnostics_record", action="store_false",
+                        help="关闭自动逐帧数据记录")
+    parser.add_argument("--diagnostics-video", dest="diagnostics_video", action="store_true",
+                        help="开启自动窗口/预览录像")
     parser.add_argument("--no-diagnostics-video", dest="diagnostics_video", action="store_false",
                         help="保留自动数据记录，关闭窗口录像")
-    parser.set_defaults(diagnostics=is_jetson)
+    parser.set_defaults(diagnostics=is_jetson, diagnostics_record=False, diagnostics_video=False)
     return parser
 
 

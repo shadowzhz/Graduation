@@ -48,6 +48,7 @@ class LatencyProbe:
         self.period = float(period)
         self._lock = threading.Lock()
         self._delivery = deque(maxlen=31)
+        self._delivery_cache = None
         self._history = deque()        # (t, x, y) 已下发的指令点
         self._pending_seq = deque()    # (seq, t) 等待 PLC 确认的序号
         self._last_actual = None       # (t, x, y)
@@ -60,8 +61,12 @@ class LatencyProbe:
         """目标发布到写完序号的近期中位数。没有新样本时按半周期估算。"""
         with self._lock:
             if not self._delivery or time.perf_counter() - self._delivery[-1][0] > HISTORY_SECONDS:
+                self._delivery_cache = None
                 return self.period / 2
-            return _percentile([delay for _, delay in self._delivery], 0.5)
+            last_stamp = self._delivery[-1][0]
+            if self._delivery_cache is None or self._delivery_cache[0] != last_stamp:
+                self._delivery_cache = (last_stamp, _percentile([delay for _, delay in self._delivery], 0.5))
+            return self._delivery_cache[1]
 
     def _reset_window(self):
         self._w = {key: [] for key in _KEYS}
@@ -82,6 +87,7 @@ class LatencyProbe:
                     while self._delivery and now - self._delivery[0][0] > HISTORY_SECONDS:
                         self._delivery.popleft()
                     self._delivery.append((now, delay))
+                    self._delivery_cache = None
             if self._last_cmd is not None:
                 t0, x0, y0 = self._last_cmd
                 step = math.hypot(x - x0, y - y0)

@@ -103,41 +103,109 @@ class TrajectoryPredictor:
         sample_elapsed = 0.0
         duration = 0.0
 
+        eps = core.COLLISION_EPSILON
+        left_safe = core.RINK_LEFT + core.STONE_RADIUS + eps
+        right_safe = core.RINK_RIGHT - core.STONE_RADIUS - eps
+        top_safe = core.RINK_TOP + core.STONE_RADIUS + eps
+        bot_safe = core.RINK_BOTTOM - core.STONE_RADIUS - eps
+        post_min_dist = core.STONE_RADIUS + core.GOAL_POST_RADIUS
+        y_safe_top = max(top_safe, core.RINK_TOP + post_min_dist)
+        y_safe_bot = min(bot_safe, core.RINK_BOTTOM - post_min_dist)
+
+        friction_step = core.STONE_FRICTION_DECELERATION * substep
+        max_stone_speed = core.MAX_STONE_SPEED
+        lead_horizon_limit = self.lead_horizon + 1e-9
+        hypot = math.hypot
+        has_obstacles = bool(obstacles)
+
+        x = motion.x
+        y = motion.y
+        vx = motion.vx
+        vy = motion.vy
+        speed = current_speed
+        response_active = motion.response_active
+
         for _ in range(max_simulation_steps):
             duration += substep
-            bounced_this_step = motion.step(substep)
-            if duration <= self.lead_horizon + 1e-9:
-                lead_samples.append((duration, motion.x, motion.y))
+            x += vx * substep
+            y += vy * substep
 
-            if goal_scorer(motion):
-                trajectory.append((motion.x, motion.y))
-                break
+            if left_safe < x < right_safe and y_safe_top < y < y_safe_bot:
+                if response_active:
+                    motion.x = x
+                    motion.y = y
+                    motion.vx = vx
+                    motion.vy = vy
+                    motion.advance_velocity(substep)
+                    vx = motion.vx
+                    vy = motion.vy
+                    response_active = motion.response_active
+                    speed = 0.0 if (vx == 0.0 and vy == 0.0) else hypot(vx, vy)
+                else:
+                    new_speed = speed - friction_step
+                    if speed <= 1e-9 or new_speed <= 1e-9:
+                        vx = 0.0
+                        vy = 0.0
+                        speed = 0.0
+                    else:
+                        scale = new_speed / speed
+                        vx *= scale
+                        vy *= scale
+                        if new_speed > max_stone_speed:
+                            max_scale = max_stone_speed / new_speed
+                            vx *= max_scale
+                            vy *= max_scale
+                        speed = 0.0 if (vx == 0.0 and vy == 0.0) else hypot(vx, vy)
 
-            if bounced_this_step:
-                if (motion.x, motion.y) != trajectory[-1]:
-                    trajectory.append((motion.x, motion.y))
-                sample_elapsed = 0.0
+                if duration <= lead_horizon_limit:
+                    lead_samples.append((duration, x, y))
+            else:
+                motion.x = x
+                motion.y = y
+                motion.vx = vx
+                motion.vy = vy
+                # Keep both calls unconditional: short-circuiting with `or` would skip goal posts on wall bounces.
+                bounced_this_step = motion.resolve_walls()
+                bounced_this_step = motion.resolve_goal_posts() or bounced_this_step
+                motion.advance_velocity(substep)
+                x = motion.x
+                y = motion.y
+                vx = motion.vx
+                vy = motion.vy
+                response_active = motion.response_active
+                speed = 0.0 if (vx == 0.0 and vy == 0.0) else hypot(vx, vy)
 
-            if obstacles:
-                if any((motion.x - ox) ** 2 + (motion.y - oy) ** 2 <= collision_distance_sq for ox, oy in obstacles):
-                    trajectory.append((motion.x, motion.y))
+                if duration <= lead_horizon_limit:
+                    lead_samples.append((duration, x, y))
+
+                if goal_scorer(motion):
+                    trajectory.append((x, y))
                     break
 
-            speed = math.hypot(motion.vx, motion.vy)
-            if speed <= stop_speed and not motion.response_active:
-                if (motion.x, motion.y) != trajectory[-1]:
-                    trajectory.append((motion.x, motion.y))
+                if bounced_this_step:
+                    if (x, y) != trajectory[-1]:
+                        trajectory.append((x, y))
+                    sample_elapsed = 0.0
+
+            if has_obstacles:
+                if any((x - ox) ** 2 + (y - oy) ** 2 <= collision_distance_sq for ox, oy in obstacles):
+                    trajectory.append((x, y))
+                    break
+
+            if speed <= stop_speed and not response_active:
+                if (x, y) != trajectory[-1]:
+                    trajectory.append((x, y))
                 break
 
             sample_elapsed += substep
             if sample_elapsed + 1e-9 >= point_interval:
                 sample_elapsed -= point_interval
-                if (motion.x, motion.y) != trajectory[-1]:
-                    trajectory.append((motion.x, motion.y))
+                if (x, y) != trajectory[-1]:
+                    trajectory.append((x, y))
         else:
             raise RuntimeError(f"prediction exceeded max_simulation_steps={max_simulation_steps} before reaching a terminal state")
 
-        return PredictionState(trajectory, (motion.x, motion.y), duration, source_state, lead_samples)
+        return PredictionState(trajectory, (x, y), duration, source_state, lead_samples)
 
     @staticmethod
     def _normalize_stone(stone_or_x: Any, y: float | None = None, vx: float | None = None, vy: float | None = None) -> StoneMotion:

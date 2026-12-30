@@ -70,7 +70,7 @@ def test_cached_lead_matches_physics_without_second_simulation():
         for delay in (0, 0.05):
             current = replace(state, control_delay=delay)
             reference = AirHockeyAI(mallet_speed=700).choose_target(current)
-            with patch("air_hockey.physics.StoneMotion.step", side_effect=AssertionError("重复预测")):
+            with patch.object(TrajectoryPredictor, "predict", side_effect=AssertionError("重复预测")):
                 actual = AirHockeyAI(mallet_speed=700).choose_target(current, prediction=prediction)
             assert math.isclose(actual.target_x, reference.target_x, abs_tol=0.2)
             targets.append(actual.target_x)

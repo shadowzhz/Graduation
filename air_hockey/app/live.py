@@ -259,7 +259,7 @@ class LiveSession:
                         if self.args.diagnostics_video:
                             self.preview_video = recording.enter_context(PreviewVideo(folder))
                     threading.Thread(target=self._encoding_loop, name="encoder", daemon=True).start()
-                    self.window.start(self.preview_lock, self.shared)
+                    self.window.start(self.preview_lock, self.shared, preview_fps=self.args.preview_fps)
                     self.window.root.mainloop()
             except KeyboardInterrupt:
                 pass
@@ -333,18 +333,9 @@ class LiveSession:
         runtime.set_ai_feedback(feedback)
         process_start = time.perf_counter() if samples is not None else 0.0
         result = runtime.process_frame(frame)
-        if samples is not None:
-            samples.add("capture_read_ms", frame.capture_read_ms)
-            samples.add("color_convert_ms", frame.color_convert_ms)
-            samples.add("post_read_wait_ms", max(0.0, (process_start - frame.timestamp) * 1000.0))
-            samples.add("vision_ms", (time.perf_counter() - process_start) * 1000.0)
-            samples.add("detect_ms", runtime.last_detect_ms)
-            samples.add("prediction_ms", runtime.last_predict_ms)
-            samples.add("ai_ms", runtime.last_ai_ms)
-            if result.ai_decision is not None:
-                samples.add("control_delay_ms", runtime.last_control_delay * 1000.0)
-            if frame.gst_pts_ns is not None:
-                self.gst_pts_count += 1
+        vision_ms = (time.perf_counter() - process_start) * 1000.0 if samples is not None else 0.0
+        if samples is not None and frame.gst_pts_ns is not None:
+            self.gst_pts_count += 1
 
         # PLC 只接收 AI 半场目标；轴反馈在本帧 AI 计算前更新。
         decision = result.ai_decision
@@ -356,31 +347,55 @@ class LiveSession:
         if plc_request is not None:
             self.decision_ages.append((time.perf_counter() - frame.timestamp) * 1000.0)
         if samples is not None:
-            samples.add("plc_prepare_submit_ms", (time.perf_counter() - plc_prepare_start) * 1000.0)
+            plc_prepare_submit_ms = (time.perf_counter() - plc_prepare_start) * 1000.0
+            items = [
+                ("capture_read_ms", frame.capture_read_ms),
+                ("color_convert_ms", frame.color_convert_ms),
+                ("post_read_wait_ms", max(0.0, (process_start - frame.timestamp) * 1000.0)),
+                ("vision_ms", vision_ms),
+                ("detect_ms", runtime.last_detect_ms),
+                ("prediction_ms", runtime.last_predict_ms),
+                ("ai_ms", runtime.last_ai_ms),
+                ("plc_prepare_submit_ms", plc_prepare_submit_ms),
+            ]
+            if result.ai_decision is not None:
+                items.append(("control_delay_ms", runtime.last_control_delay * 1000.0))
+            samples.add_many(items)
         if self.recorder is not None:
             self.recorder.record(result, ai_decision=decision, plc_request=plc_request,
                                  plc_state=None if plc is None else plc.motion_snapshot())
 
-        status_text = format_status(
-            result,
-            runtime.camera_geometry.enabled and runtime.camera_geometry.camera_matrix is not None,
-        )
-        if self.args.dry_run:
-            status_text += " | DRY-RUN: motion blocked"
+        now = time.perf_counter()
         plc_gate = plc_text = None
         if plc is not None:
-            plc_text, plc_gate = plc_status_text(plc, feedback, time.perf_counter(), dry_run=self.args.dry_run)
-            status_text += plc_text
-        self._log_gate_change(result, frame, feedback, status_text, plc_gate)
+            plc_text, plc_gate = plc_status_text(plc, feedback, now, dry_run=self.args.dry_run)
+        track = result.track
+        track_key = None if track is None else (track.track_id, result.track_confirmed)
+        gate = result.rally.state, result.rally.reason, track_key, plc_gate
+        gate_changed = gate != getattr(self, "_last_gate", None)
+        stats_interval = 1.0 if self.headless else STATS_INTERVAL
+        stats_due = now - self._stats_timer >= stats_interval
+
+        status_text = None
+        if gate_changed or stats_due:
+            status_text = format_status(
+                result,
+                runtime.camera_geometry.enabled and runtime.camera_geometry.camera_matrix is not None,
+            )
+            if self.args.dry_run:
+                status_text += " | DRY-RUN: motion blocked"
+            if plc_text is not None:
+                status_text += plc_text
+        if gate_changed:
+            self._log_gate_change(result, frame, feedback, status_text, plc_gate)
         if not self.headless:
             with self.preview_lock:
                 self.shared["result"] = result
                 self.shared["result_seq"] = result.frame.sequence
                 self.shared["plc"] = None if plc is None else (plc_text, plc_gate)
 
-        stats_interval = 1.0 if self.headless else STATS_INTERVAL
-        if time.perf_counter() - self._stats_timer >= stats_interval:
-            self._stats_timer = time.perf_counter()
+        if stats_due:
+            self._stats_timer = now
             self._print_stats(result, status_text)
 
     def _log_gate_change(self, result, frame, feedback, status_text, plc_gate):

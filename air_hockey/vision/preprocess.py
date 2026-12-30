@@ -54,6 +54,17 @@ def threshold(image, lower, upper, color_space="hsv"):
         return cv2.inRange(converted, lower_array, high_hue) | cv2.inRange(converted, low_hue, upper_array)
     return cv2.inRange(converted, lower_array, upper_array)
 
+_KERNEL_CACHE = {}
+
+
+def _ellipse_kernel(kernel_size):
+    kernel = _KERNEL_CACHE.get(kernel_size)
+    if kernel is None:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+        _KERNEL_CACHE[kernel_size] = kernel
+    return kernel
+
+
 # 形态学处理
 def morphology(mask, kernel_size=5, iterations=1):  # iterations 是处理力度，值越大处理越强，但是可能破坏冰壶真正的轮廓
     """开运算去散点，闭运算补小孔。"""
@@ -66,8 +77,8 @@ def morphology(mask, kernel_size=5, iterations=1):  # iterations 是处理力度
     if iterations == 0:
         return mask.copy()
 
-    # 用于处理像素的小窗口
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    # 用于处理像素的小窗口（只读复用，避免每帧重新分配）
+    kernel = _ellipse_kernel(kernel_size)
 
     # 开运算，腐蚀 -> 膨胀，去掉小的孤立噪点
     opened = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=iterations)

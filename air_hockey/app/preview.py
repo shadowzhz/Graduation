@@ -63,7 +63,8 @@ class PreviewBrightness:
         self.reference = None
 
     def gain(self, image):
-        blue, green, red = cv2.mean(image[::8, ::8])[:3]
+        # Pure row stride keeps cv::Mat contiguous along rows without a strided-column copy.
+        blue, green, red = cv2.mean(image[::16])[:3]
         brightness = 0.114 * blue + 0.587 * green + 0.299 * red
         if self.reference is None:
             self.reference = brightness
@@ -286,10 +287,11 @@ class VisionWindow:
         if link is not None:
             link.reset_axis(axis)
 
-    def start(self, lock, shared):
+    def start(self, lock, shared, preview_fps=20.0):
         self._lock = lock
         self._shared = shared
-        self.root.after(33, self._tick)
+        self._tick_ms = max(16, round(1000.0 / preview_fps))
+        self.root.after(self._tick_ms, self._tick)
 
     def _tick(self):
         if self.closed:
@@ -310,7 +312,7 @@ class VisionWindow:
                 self.closed = True
                 self.root.after(2500, self.root.destroy)
                 return
-            self.root.after(33, self._tick)
+            self.root.after(self._tick_ms, self._tick)
         except tk.TclError:
             self.closed = True
 

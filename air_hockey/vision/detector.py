@@ -1,7 +1,7 @@
 """颜色阈值 + 轮廓几何约束的冰壶检测，检测这一帧里冰壶在哪里"""
 
 from dataclasses import replace
-from math import hypot, inf, pi        # inf 代表无穷大
+from math import hypot, inf, isqrt, pi        # inf 代表无穷大
 
 import cv2
 
@@ -14,6 +14,8 @@ from .types import Detection, ROI
 SEARCH_DOWNSCALE_AREA = 250_000
 SEARCH_DOWNSCALE_SCALE = 0.5
 SEARCH_DOWNSCALE_INTERP = cv2.INTER_NEAREST   # 最近邻：缩放开销最小，阈值不受影响
+# 绑定精测半窗上限，保证 (2 * half)^2 <= SEARCH_DOWNSCALE_AREA，避免降采样分支无限递归。
+_MAX_REFINE_HALF = min(160, (isqrt(SEARCH_DOWNSCALE_AREA) - 1) // 2)
 
 # 冰壶检测器：对外返回统一 CurlingState（raw 像素坐标 + 置信度），找不到返回 None
 class StoneDetector:
@@ -95,6 +97,9 @@ class StoneDetector:
                                  interpolation=SEARCH_DOWNSCALE_INTERP)
 
         mask = threshold(cropped, self.lower, self.upper, self.color_space)             # 颜色筛选
+        # 阈值后即判空：无目标帧连开运算、闭运算和轮廓提取一并跳过，有目标帧只扫描一次 countNonZero。
+        if cv2.countNonZero(mask) == 0:
+            return []
         kernel = self.morphology_kernel if scale >= 1.0 else max(3, int(round(self.morphology_kernel * scale)))
         mask = morphology(mask, kernel, self.morphology_iterations)                     # 形态学处理
 
@@ -135,7 +140,7 @@ class StoneDetector:
             # （动态 ROI 走原分辨率）之间位置差可达 1px，200fps 下就是一次假速度
             refined = []
             for c in candidates:
-                half = min(int(c.radius * 2) + 8, 240)  # 窗口面积 < SEARCH_DOWNSCALE_AREA，保证不再降采样
+                half = min(int(c.radius * 2) + 8, _MAX_REFINE_HALF)  # 窗口面积 <= SEARCH_DOWNSCALE_AREA，保证不再降采样
                 window = ROI(int(c.x) - half, int(c.y) - half, 2 * half, 2 * half)
                 found = self.detect_candidates(frame, dynamic_roi=window)
                 if found:

@@ -76,6 +76,7 @@ class PLCLink:
         # 现场延迟排查：PC → PLC → 轴 分段统计（见 control/latency.py）
         self.latency = LatencyProbe(self.period)
         self._sent_snapshot = None      # (perf_counter 时刻, 物理 x, 物理 y) 最近一次成功下发
+        self._reachable_bounds_cache = None
 
     def start(self):
         with self._lock:
@@ -210,10 +211,16 @@ class PLCLink:
         必须和下发时夹取用的是同一份 limits：范围更宽的话 AI 会一直瞄够不到的点，
         下发时又被默默夹回包络，机械臂长期顶在包络角点上。
         """
+        key = (self.zone, self.limits)
+        cached = self._reachable_bounds_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
         limits = self.limits
         left, top = self.physical_to_game(limits.command_x_min, limits.command_y_min)
         right, bottom = self.physical_to_game(limits.command_x_max, limits.command_y_max)
-        return left, right, top, bottom
+        bounds = (left, right, top, bottom)
+        self._reachable_bounds_cache = (key, bounds)
+        return bounds
 
     def latency_report(self):
         """延迟排查汇总（一行文本, 结论提示列表），调用后清零统计窗口。"""

@@ -22,6 +22,7 @@ from ..game_state import CurlingState
 from .schema import RECORDING_FORMAT, RECORDING_VERSION, build_document, build_frame
 
 _MAX_PENDING_FRAMES = 256
+_FLUSH_BATCH_SIZE = 32
 
 
 def _lock_journal(journal) -> None:
@@ -148,6 +149,13 @@ class RuntimeRecorder:
             plc_state=plc_state,
         )
 
+    def _flush_journal(self) -> None:
+        self._journal.flush()
+        now = time.monotonic()
+        if now - self._last_sync >= self.sync_interval:
+            os.fsync(self._journal.fileno())
+            self._last_sync = now
+
     def _write_journal_entry(
         self,
         frame_index: int,
@@ -158,6 +166,7 @@ class RuntimeRecorder:
         ai_decision,
         plc_request,
         plc_state,
+        flush: bool = True,
     ) -> None:
         frame = build_frame(
             frame_index,
@@ -171,24 +180,42 @@ class RuntimeRecorder:
         )
         line = json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n"
         self._journal.write(line)
-        self._journal.flush()
-        now = time.monotonic()
-        if now - self._last_sync >= self.sync_interval:
-            os.fsync(self._journal.fileno())
-            self._last_sync = now
+        if flush:
+            self._flush_journal()
 
     def _writer_loop(self) -> None:
         assert self._queue is not None
+        unflushed = 0
         while True:
             item = self._queue.get()
             try:
                 if item is self._writer_stop:
+                    if unflushed > 0 and self._journal is not None:
+                        try:
+                            self._flush_journal()
+                        except Exception as exc:
+                            if self._error is None:
+                                self._error = exc
+                        unflushed = 0
                     return
                 if self._error is None:
-                    self._write_journal_entry(*item)
+                    # Positional flush flag keeps 8+1 *args mocks working without **kwargs.
+                    self._write_journal_entry(*item, False)
+                    unflushed += 1
+                    if unflushed >= _FLUSH_BATCH_SIZE or self._queue.empty():
+                        self._flush_journal()
+                        unflushed = 0
             except Exception as exc:
+                # Flush already-written frames before surfacing the error so recovery/to_dict stay complete.
+                if unflushed > 0 and self._journal is not None:
+                    try:
+                        self._journal.flush()
+                    except OSError:
+                        pass
+                    unflushed = 0
                 # 出错后继续取走队列里的帧，让前台的 join 能结束。
-                self._error = exc
+                if self._error is None:
+                    self._error = exc
             finally:
                 self._queue.task_done()
 

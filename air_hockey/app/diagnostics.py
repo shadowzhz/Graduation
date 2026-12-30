@@ -133,7 +133,7 @@ def record_run(args, project_root, max_runs=MAX_DIAGNOSTIC_RUNS):
     args.diagnostics_dir = folder
     perf_path = None
     if not args.sim:
-        if args.record is None:
+        if args.record is None and getattr(args, "diagnostics_record", False):
             args.record = str(folder / "vision.json")
         if args.perf_json is None:
             args.perf_json = str(folder / "perf.json")
