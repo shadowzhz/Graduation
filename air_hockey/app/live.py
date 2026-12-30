@@ -186,7 +186,7 @@ class LiveSession:
                 "fatal": None,
             }
 
-        self.camera = CameraManager(CameraConfig(device=args.camera_device))
+        self.camera = CameraManager(CameraConfig(device=args.camera_device, backend=args.camera_backend))
         try:
             self.camera.start()
             if args.record:

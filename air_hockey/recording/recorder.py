@@ -8,7 +8,6 @@ RuntimeRecorder 从实时 VisionResult 中抽取 CurlingState / PredictionState 
 
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -18,19 +17,82 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+if os.name == "posix":
+    import fcntl
+
 from ..game_state import CurlingState
 from .schema import RECORDING_FORMAT, RECORDING_VERSION, build_document, build_frame
 
 _MAX_PENDING_FRAMES = 256
 _FLUSH_BATCH_SIZE = 32
+_LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+_LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+_ERROR_SHARING_VIOLATION = 32
+_ERROR_LOCK_VIOLATION = 33
+# Windows LockFileEx is mandatory; lock a sentinel byte far past EOF so active
+# writers and recover() stay mutually exclusive without blocking reads of [0, EOF).
+_LOCK_OFFSET_LOW = 0
+_LOCK_OFFSET_HIGH = 0x7FFFFFFF
+
+
+def _lock_journal_windows(journal) -> None:
+    """Acquire a non-blocking exclusive byte-range lock on Windows via LockFileEx."""
+    import ctypes as _ctypes
+    import msvcrt as _msvcrt
+
+    class _OVERLAPPED(_ctypes.Structure):
+        _fields_ = [
+            ("Internal", _ctypes.c_size_t),
+            ("InternalHigh", _ctypes.c_size_t),
+            ("Offset", _ctypes.c_uint32),
+            ("OffsetHigh", _ctypes.c_uint32),
+            ("hEvent", _ctypes.c_void_p),
+        ]
+
+    kernel32 = _ctypes.WinDLL("kernel32", use_last_error=True)
+    lock_file_ex = kernel32.LockFileEx
+    lock_file_ex.argtypes = [
+        _ctypes.c_void_p,
+        _ctypes.c_uint32,
+        _ctypes.c_uint32,
+        _ctypes.c_uint32,
+        _ctypes.c_uint32,
+        _ctypes.POINTER(_OVERLAPPED),
+    ]
+    lock_file_ex.restype = _ctypes.c_int
+
+    handle = _msvcrt.get_osfhandle(journal.fileno())
+    overlapped = _OVERLAPPED()
+    overlapped.Offset = _LOCK_OFFSET_LOW
+    overlapped.OffsetHigh = _LOCK_OFFSET_HIGH
+    ok = lock_file_ex(
+        handle,
+        _LOCKFILE_EXCLUSIVE_LOCK | _LOCKFILE_FAIL_IMMEDIATELY,
+        0,
+        1,
+        0,
+        _ctypes.byref(overlapped),
+    )
+    if not ok:
+        err = _ctypes.get_last_error()
+        if err in (_ERROR_LOCK_VIOLATION, _ERROR_SHARING_VIOLATION):
+            raise BlockingIOError(err, f"recording journal is locked (WinError {err})")
+        raise _ctypes.WinError(err)
 
 
 def _lock_journal(journal) -> None:
     journal.seek(0)
-    fcntl.flock(journal, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if os.name == "posix":
+        fcntl.flock(journal, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    elif os.name == "nt":
+        _lock_journal_windows(journal)
+    else:
+        raise NotImplementedError(f"当前平台不支持日志排他锁: {os.name}")
 
 
 def _sync_directory(directory: Path) -> None:
+    if os.name != "posix":
+        return
     descriptor = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(descriptor)
@@ -357,8 +419,8 @@ class RuntimeRecorder:
         with journal_path.open(encoding="utf-8") as journal:
             _lock_journal(journal)
             _write_document(journal, path, 2)
-            journal_path.unlink()
-            _sync_directory(path.parent)
+        journal_path.unlink()
+        _sync_directory(path.parent)
         return path
 
     def __enter__(self) -> "RuntimeRecorder":

@@ -21,7 +21,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from air_hockey import core_config as core
-from air_hockey.camera import CameraConfig, CameraManager
+from air_hockey.camera import CameraConfig, CameraManager, VALID_CAMERA_BACKENDS
 from air_hockey.vision.geometry import CameraGeometry
 
 # 点击顺序是【游戏坐标】的四角，不是屏幕上的左上右上：TL=(RINK_LEFT, RINK_TOP) 在机器端。
@@ -43,7 +43,10 @@ def parse_args():
     parser = argparse.ArgumentParser(description="球台四点 Homography 标定（undistorted -> table）")
     parser.add_argument("--calibration", default="calibration/camera_calibration.npz", help="相机内参标定文件")
     parser.add_argument("--output", default="calibration/table_homography.npz", help="输出单应矩阵文件")
-    parser.add_argument("--device", default=None, help="摄像头路径，例如 /dev/video0；不给则依次尝试 /dev/video*")
+    parser.add_argument("--backend", choices=VALID_CAMERA_BACKENDS, default="auto",
+                        help="相机采集后端（auto/gstreamer/opencv/dshow/msmf）")
+    parser.add_argument("--device", default=None,
+                        help="摄像头设备（Linux 传 /dev/video0 等路径，Windows 传编号如 0、1）；不给则自动探测")
     parser.add_argument("--image", default=None, help="改用静态图片而非相机")
     return parser.parse_args()
 
@@ -92,7 +95,7 @@ def grab_frame(args) -> np.ndarray:
             raise SystemExit(f"无法读取图片: {args.image}")
         return image
 
-    camera = CameraManager(CameraConfig(device=args.device))
+    camera = CameraManager(CameraConfig(device=args.device, backend=args.backend))
     try:
         camera.start(timeout=3.0)
     except Exception as exc:

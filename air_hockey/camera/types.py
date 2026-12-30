@@ -1,8 +1,33 @@
 """摄像头层数据结构，定义数据格式"""
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
 import time
+
+VALID_CAMERA_BACKENDS = ("auto", "gstreamer", "opencv", "dshow", "msmf")
+
+
+def is_jetson_platform() -> bool:
+    """Detect NVIDIA Jetson (L4T) platform via /etc/nv_tegra_release."""
+    return Path("/etc/nv_tegra_release").is_file()
+
+
+def resolve_backend(backend: str = "auto", *, is_jetson: Optional[bool] = None) -> str:
+    """Resolve camera backend name.
+
+    "auto" keeps GStreamer on Jetson and selects OpenCV elsewhere.
+    Explicit backend names are returned as-is after validation.
+    """
+    normalized = str(backend).strip().lower()
+    if normalized not in VALID_CAMERA_BACKENDS:
+        raise ValueError(
+            f"不支持的相机后端: {backend!r}；可选值: {', '.join(VALID_CAMERA_BACKENDS)}"
+        )
+    if normalized == "auto":
+        jetson = is_jetson_platform() if is_jetson is None else is_jetson
+        return "gstreamer" if jetson else "opencv"
+    return normalized
 
 
 @dataclass
@@ -22,6 +47,7 @@ class CameraConfig:
     """摄像头的请求参数，实际开成什么模式要看 CameraInfo。"""
 
     device: Optional[str] = None
+    backend: str = "auto"
 
     # 请求分辨率
     width: int = 1280

@@ -182,7 +182,32 @@ python3 -m air_hockey.evaluation.interception --runs 10 --seed 200 --delays 0 30
 
 模型按 100 Hz 采样，以双单轴恒速上限执行延迟目标。球心与槌心距离不超过两者半径之和即算接触。模型没有模拟电机加减速、PLC 握手、真实图像误检和接触后的反弹，接触率不能直接当作实机守门成功率。
 
-### 3. Jetson 部署与硬件解码
+### 3. Windows 原生环境安装与运行
+
+推荐使用 **64 位 Python 3.10 ~ 3.12**（官方安装包，勾选 `tcl/tk and IDLE`）。Windows 上默认使用 OpenCV（`CAP_DSHOW` + `MJPG`）采集并输出 BGR 帧，PLC 复用 `python-snap7` 3.x 纯 Python 协议栈，无需手动放置 `snap7.dll`。
+
+```powershell
+# 安装依赖
+pip install -r requirements.txt
+
+# 1. 实测相机采集 FPS（建议固定传入 --device 索引，避免笔记本自带摄像头抢占 0）
+python air_hockey/tools/probe_camera.py --backend dshow --device 0 --benchmark --duration 10
+
+# 2. 相机内参标定与球台四点 Homography 标定
+python air_hockey/tools/calibrate_camera.py --backend dshow --device 0 --cols 10 --rows 7 --square-size 25
+python air_hockey/tools/calibrate_table.py --backend dshow --device 0
+
+# 3. 启动实时视觉演示 / 实机 PLC 预演
+python main.py --camera-backend dshow --camera-device 0
+python -u main.py --camera-backend dshow --camera-device 0 --plc 192.168.0.64 --dry-run
+
+# 4. 自动化回归测试
+python tests/run_tests.py
+```
+
+> 说明：Windows 默认系统时钟粒度为 15.6 ms；`PLCLink` 工作线程运行期间会自动通过 `winmm.timeBeginPeriod(1)` 提精并在退出时恢复，确保 100 Hz 通信节奏。`python-snap7` 版本已在 `requirements.txt` 中锁定，连实机前建议先用 `--dry-run` 核对心跳位读写。
+
+### 4. Jetson 部署与硬件解码
 
 现场 Xavier NX 使用 L4T R35.6.5、系统 Python 3.8.10、NumPy 1.17.4、OpenCV 4.5.4、GStreamer 1.16.3 和 PyGObject 3.36.0。图形界面依赖 Tkinter，PLC 通信使用已验证的 `python-snap7` 1.3。
 
@@ -199,7 +224,7 @@ python3 -m air_hockey.evaluation.interception --runs 10 --seed 200 --delays 0 30
 
 Jetson 上视觉模式默认使用 2 个 OpenCV 并行线程。现场开启预览和自动录制、未连接 PLC 的四次短测中，2 线程实际处理 122–123 FPS，6 线程处理 113–117 FPS。可用 `--opencv-threads N` 临时覆盖。实际线程数会写入终端日志。
 
-### 4. 自动保存诊断数据
+### 5. 自动保存诊断数据
 
 用 `python3 main.py --diagnostics` 启动项目，每次运行会在 `runs/diagnostics/` 新建一个目录。视觉模式保存终端日志、逐帧数据、PLC 反馈（连接时）和性能统计。加 `--sim` 时改为记录仿真状态。正常结束后，`summary.json` 汇总帧率、跳帧和 PLC 事件。
 

@@ -11,13 +11,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from air_hockey.camera import CameraConfig, CameraManager
+from air_hockey.camera import CameraConfig, CameraManager, VALID_CAMERA_BACKENDS
 
 
 def build_parser():
     parser = argparse.ArgumentParser(description="测试纯摄像头采集 FPS，不启动 GUI 和检测")
     parser.add_argument("--benchmark", action="store_true", help="运行 FPS 基准测试")
-    parser.add_argument("--device", default=None, help="摄像头路径，例如 /dev/video0；不给则依次尝试 /dev/video*")
+    parser.add_argument("--backend", choices=VALID_CAMERA_BACKENDS, default="auto",
+                        help="相机采集后端（auto/gstreamer/opencv/dshow/msmf）")
+    parser.add_argument("--device", default=None,
+                        help="摄像头设备（Linux 传 /dev/video0 等路径，Windows 传编号如 0、1）；不给则自动探测")
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--fps", type=float, default=200.0, dest="requested_fps")
@@ -49,6 +52,7 @@ def run_benchmark(args):
 
     config = CameraConfig(
         device=args.device,
+        backend=args.backend,
         width=args.width,
         height=args.height,
         requested_fps=args.requested_fps,

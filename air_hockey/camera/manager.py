@@ -1,13 +1,15 @@
 """Latest-frame camera capture with observable startup and runtime failures."""
 
 import glob
+import os
 import threading
 import time
 
 from .buffer import FrameBuffer
 from .gst_backend import GStreamerBackend
+from .opencv_backend import OpenCVCameraBackend
 from .stats import FPSStats
-from .types import CameraConfig, Frame
+from .types import CameraConfig, Frame, resolve_backend
 
 
 class CameraManager:
@@ -40,14 +42,33 @@ class CameraManager:
         with self._lock:
             return self._running
 
-    def _devices(self):
-        if self.config.device:
+    def _resolve_backend_name(self) -> str:
+        return resolve_backend(self.config.backend)
+
+    def _create_backend(self, backend_name: str):
+        if backend_name == "gstreamer":
+            return GStreamerBackend(self.config)
+        return OpenCVCameraBackend(self.config)
+
+    def _devices(self, backend_name=None):
+        if self.config.device is not None and str(self.config.device).strip() != "":
             return [self.config.device]
+        resolved = self._resolve_backend_name() if backend_name is None else backend_name
+        if resolved == "gstreamer":
+            devices = glob.glob("/dev/video*")
+            return sorted(
+                (device for device in devices if device.rsplit("video", 1)[-1].isdigit()),
+                key=lambda device: int(device.rsplit("video", 1)[-1]),
+            )
+        if os.name == "nt":
+            return [0, 1, 2, 3, 4]
         devices = glob.glob("/dev/video*")
-        return sorted(
-            (device for device in devices if device.rsplit("video", 1)[-1].isdigit()),
-            key=lambda device: int(device.rsplit("video", 1)[-1]),
-        )
+        if devices:
+            return sorted(
+                (device for device in devices if device.rsplit("video", 1)[-1].isdigit()),
+                key=lambda device: int(device.rsplit("video", 1)[-1]),
+            )
+        return [0, 1, 2, 3, 4]
 
     def _stop_locked(self):
         with self._lock:
@@ -82,9 +103,10 @@ class CameraManager:
                 self._error = None
 
             errors = []
-            devices = self._devices()
+            backend_name = self._resolve_backend_name()
+            devices = self._devices(backend_name)
             for device in devices:
-                backend = GStreamerBackend(self.config)
+                backend = self._create_backend(backend_name)
                 try:
                     backend.open(device)
                 except Exception as exc:
@@ -139,6 +161,7 @@ class CameraManager:
                         5.0, 10.0 / max(1.0, self.config.requested_fps)
                     ):
                         raise RuntimeError("摄像头采集长时间没有返回图像")
+                    self._stop.wait(0.005)
                     continue
                 now = time.perf_counter()
                 last_sample = now

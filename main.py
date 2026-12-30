@@ -31,6 +31,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 from air_hockey.app.diagnostics import record_run
 from air_hockey.app.live import run_vision
+from air_hockey.camera import VALID_CAMERA_BACKENDS
 from air_hockey.control.protocol import PLC_HELP
 from air_hockey.control.link import DEFAULT_PERIOD
 from air_hockey.control.limits import (
@@ -96,7 +97,10 @@ def build_parser():
     parser.add_argument("--preview-fps", type=float, default=20.0, help="预览刷新率上限")
     parser.add_argument("--opencv-threads", type=int, default=2 if is_jetson else None,
                         metavar="N", help="视觉 OpenCV 并行线程数（Jetson 默认 2，其他平台沿用 OpenCV 默认）")
-    parser.add_argument("--camera-device", default=None, help="相机路径（如 /dev/video2）；不给则依次尝试 /dev/video*")
+    parser.add_argument("--camera-backend", choices=VALID_CAMERA_BACKENDS, default="auto",
+                        help="相机采集后端（auto：Jetson 用 gstreamer，其他平台用 opencv；Windows 可选 dshow/msmf）")
+    parser.add_argument("--camera-device", default=None,
+                        help="相机设备（Linux 传 /dev/video2 等路径，Windows 传摄像头编号如 0、1）；不给则自动探测")
     parser.add_argument("--calibration", default="calibration/camera_calibration.npz", help="相机内参标定文件")
     parser.add_argument("--table-calibration", default="calibration/table_homography.npz", help="球台四点 Homography 标定文件")
     parser.add_argument("--disable-undistort", action="store_true", help="关闭相机畸变校正（必须同时 --disable-homography）")

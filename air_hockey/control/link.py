@@ -6,7 +6,10 @@ start/stop 与 set_target 不做任何网络 I/O。
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import ctypes
 import math
+import os
 import queue
 import threading
 import time
@@ -27,6 +30,29 @@ DEFAULT_PERIOD = 0.01
 RECONNECT_INTERVAL = 2.0
 TARGET_MAX_AGE = 0.25
 ECHO_TIMEOUT = 1.0
+
+
+@contextmanager
+def high_resolution_timer(period_ms: int = 1):
+    """Windows 上临时将系统时钟粒度设为 1 ms，避免 Event.wait 被 15.6 ms 节拍拖慢。"""
+    if os.name != "nt":
+        yield
+        return
+    winmm = None
+    active = False
+    try:
+        winmm = ctypes.windll.winmm
+        active = winmm.timeBeginPeriod(period_ms) == 0
+    except (AttributeError, OSError):
+        winmm = None
+    try:
+        yield
+    finally:
+        if active and winmm is not None:
+            try:
+                winmm.timeEndPeriod(period_ms)
+            except (AttributeError, OSError):
+                pass
 
 
 class PLCLink:
@@ -668,26 +694,27 @@ class PLCLink:
         # 按绝对截止时间排程：每轮 wait(period - 耗时) 会把唤醒开销累加成周期误差（30Hz 只到 28.8）
         next_due = time.perf_counter()
         try:
-            while not self._stop_event.is_set():
-                cycle_start = time.perf_counter()
-                try:
-                    if client.connected:
-                        self._drain_commands()
-                        if client.connected and not self._stop_event.is_set():
-                            self._cycle()
-                    else:
+            with high_resolution_timer():
+                while not self._stop_event.is_set():
+                    cycle_start = time.perf_counter()
+                    try:
+                        if client.connected:
+                            self._drain_commands()
+                            if client.connected and not self._stop_event.is_set():
+                                self._cycle()
+                        else:
+                            self._invalidate_feedback()
+                            self._retry_connect(cycle_start)
+                    except Exception as exc:
+                        self._messages.put(f"PLC 通信异常：{exc}")
                         self._invalidate_feedback()
-                        self._retry_connect(cycle_start)
-                except Exception as exc:
-                    self._messages.put(f"PLC 通信异常：{exc}")
-                    self._invalidate_feedback()
-                    client.disconnect()
-                next_due += self.period
-                remaining = next_due - time.perf_counter()
-                if remaining > 0:
-                    self._stop_event.wait(remaining)
-                else:
-                    next_due = time.perf_counter()   # 落后太多就重新对齐，避免雪崩
+                        client.disconnect()
+                    next_due += self.period
+                    remaining = next_due - time.perf_counter()
+                    if remaining > 0:
+                        self._stop_event.wait(remaining)
+                    else:
+                        next_due = time.perf_counter()   # 落后太多就重新对齐，避免雪崩
         finally:
             self._invalidate_feedback()
             if client.connected:

@@ -1342,3 +1342,57 @@ def test_toggle_axis_enable_can_disable_when_cmd_stuck_true_and_fb_false():
         assert until(lambda: not (plc.transport.db[1][0] & ((1 << 6) | (1 << 7))))
     finally:
         assert link.stop(timeout=2.0)
+
+
+def test_high_resolution_timer_calls_winmm_on_windows():
+    from air_hockey.control import link as link_module
+
+    events = []
+    fake_winmm = SimpleNamespace(
+        timeBeginPeriod=lambda ms: (events.append(("begin", ms)) or 0),
+        timeEndPeriod=lambda ms: (events.append(("end", ms)) or 0),
+    )
+    fake_windll = SimpleNamespace(winmm=fake_winmm)
+    with patch.object(link_module.os, "name", "nt"), \
+            patch.object(link_module.ctypes, "windll", fake_windll, create=True):
+        with link_module.high_resolution_timer(1):
+            events.append(("body", 1))
+    assert events == [("begin", 1), ("body", 1), ("end", 1)]
+
+
+@memory_binding()
+def test_pure_python_write_bool_reports_incompatible_snap7_api():
+    plc = PLCInterface()
+    plc._client = SimpleNamespace(protocol=SimpleNamespace())
+    plc._connected = True
+    try:
+        plc._write_bool(18, 0, 0, False)
+    except RuntimeError as exc:
+        assert "不兼容" in str(exc) and "python-snap7" in str(exc)
+        assert not plc.connected
+    else:
+        raise AssertionError("incompatible pure-Python snap7 API must raise RuntimeError")
+
+
+@memory_binding()
+def test_pure_python_write_bool_rejects_unexpected_s7_header_or_transport_size():
+    for bad_head, bad_tsize in ((0x03, 0x03), (0x32, 0x04)):
+        request = bytearray(29)
+        struct.pack_into(">BBHHHH", request, 0, bad_head, 1, 0, 1, 14, 5)
+        request[25] = bad_tsize
+        plc = PLCInterface()
+        plc._client = SimpleNamespace(
+            protocol=SimpleNamespace(
+                build_write_request=lambda *args: bytes(request),
+                check_write_response=lambda resp: None,
+            ),
+            _send_receive=lambda req: (_ for _ in ()).throw(AssertionError("must not send malformed packet")),
+        )
+        plc._connected = True
+        try:
+            plc._write_bool(18, 0, 0, True)
+        except RuntimeError as exc:
+            assert "协议头不兼容" in str(exc)
+            assert not plc.connected
+        else:
+            raise AssertionError("malformed S7 header or transport size must raise RuntimeError")

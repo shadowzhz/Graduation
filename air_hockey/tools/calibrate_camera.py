@@ -11,12 +11,16 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from air_hockey.camera import CameraConfig, CameraManager
+from air_hockey.camera import CameraConfig, CameraManager, VALID_CAMERA_BACKENDS
 from air_hockey.calibration import CameraCalibrator
 
 
 def parse_args():
     p = argparse.ArgumentParser()
+    p.add_argument('--backend', choices=VALID_CAMERA_BACKENDS, default='auto',
+                   help='相机采集后端（auto/gstreamer/opencv/dshow/msmf）')
+    p.add_argument('--device', default=None,
+                   help='摄像头设备（Linux 传 /dev/video0 等路径，Windows 传编号如 0、1）；不给则自动探测')
     p.add_argument('--cols', type=int, default=10)
     p.add_argument('--rows', type=int, default=7)
     p.add_argument('--square-size', type=float, default=25)
@@ -30,7 +34,7 @@ def parse_args():
 def main():
     args = parse_args()
     calibrator = CameraCalibrator((args.cols, args.rows), args.square_size)
-    camera = CameraManager(CameraConfig(requested_fps=args.fps))
+    camera = CameraManager(CameraConfig(device=args.device, backend=args.backend, requested_fps=args.fps))
 
     print(f'棋盘格内角点: {args.cols} x {args.rows}')
     print(f'目标样本: {args.samples}')

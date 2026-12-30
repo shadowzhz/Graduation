@@ -1,0 +1,11 @@
+# Windows / 通用桌面环境依赖（推荐 64 位 Python 3.10 ~ 3.12，安装时勾选 tcl/tk and IDLE）
+# 注意：Jetson Xavier NX 现场继续使用系统自带 Python 3.8.10 / NumPy 1.17.4 / OpenCV 4.5.4 / python-snap7 1.3，
+# 无需在 Jetson 上执行本文件的 pip 安装。
+
+numpy>=1.21,<3
+opencv-python>=4.5
+
+# PLC 实机通信（纯 Python S7 协议栈，Windows 免手工配置 snap7.dll）。
+# 已在 3.2.1 核验：BIT 写长度 bug 已修复，且保留 Areas/WordLen/S7DataItem 与字典版 read_multi_vars，
+# 与 interface.py._write_bool 的封包校验/补丁幂等兼容。
+python-snap7>=3.2,<4

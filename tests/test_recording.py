@@ -515,3 +515,103 @@ def test_async_serialization_error_reaches_close_and_leaves_a_recoverable_journa
         RuntimeRecorder.recover(path)
         frames = json.loads(path.read_text(encoding="utf-8"))["frames"]
         assert [frame["timestamp"] for frame in frames] == [1.0]
+
+
+def test_sync_directory_skips_non_posix():
+    import air_hockey.recording.recorder as recorder_module
+
+    with patch.object(recorder_module.os, "name", "nt"), \
+            patch.object(recorder_module.os, "open", side_effect=AssertionError("must not call os.open on Windows")):
+        recorder_module._sync_directory(Path("."))
+
+
+def test_recover_unlinks_journal_after_closing_handle():
+    import air_hockey.recording.recorder as recorder_module
+
+    events = []
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "close_before_unlink.json"
+        recorder = RuntimeRecorder(path)
+        recorder.record_frame(1.0, 60.0, _curling_state())
+        recorder._journal.close()
+        journal_path = path.with_name(path.name + ".journal")
+
+        real_open = Path.open
+        real_unlink = Path.unlink
+
+        class TrackedFile:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                events.append("close")
+                return self._inner.__exit__(*exc)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def __iter__(self):
+                return iter(self._inner)
+
+        def tracked_open(self, *args, **kwargs):
+            handle = real_open(self, *args, **kwargs)
+            if self == journal_path:
+                events.append("open")
+                return TrackedFile(handle)
+            return handle
+
+        def tracked_unlink(self, *args, **kwargs):
+            if self == journal_path:
+                events.append("unlink")
+            return real_unlink(self, *args, **kwargs)
+
+        with patch.object(Path, "open", tracked_open), patch.object(Path, "unlink", tracked_unlink):
+            recorder_module.RuntimeRecorder.recover(path)
+
+        assert events == ["open", "close", "unlink"]
+        assert not journal_path.exists()
+
+
+def test_windows_lock_journal_uses_lockfileex_and_maps_contention():
+    import types
+    import air_hockey.recording.recorder as recorder_module
+
+    lock_result = {"ok": 1, "last_error": 0, "calls": []}
+
+    class FakeLockFileEx:
+        argtypes = None
+        restype = None
+
+        def __call__(self, handle, flags, reserved, low, high, overlapped):
+            ov = overlapped._obj
+            lock_result["calls"].append((handle, flags, reserved, low, high, ov.OffsetHigh, ov.Offset))
+            return lock_result["ok"]
+
+    fake_kernel32 = types.SimpleNamespace(LockFileEx=FakeLockFileEx())
+    fake_msvcrt = types.SimpleNamespace(get_osfhandle=lambda fd: 4242)
+
+    class FakeJournal:
+        def seek(self, pos):
+            pass
+
+        def fileno(self):
+            return 7
+
+    with patch.dict("sys.modules", {"msvcrt": fake_msvcrt}), \
+            patch("ctypes.WinDLL", return_value=fake_kernel32, create=True), \
+            patch("ctypes.get_last_error", side_effect=lambda: lock_result["last_error"], create=True):
+        recorder_module._lock_journal_windows(FakeJournal())
+        assert lock_result["calls"] == [(4242, 0x00000002 | 0x00000001, 0, 1, 0, 0x7FFFFFFF, 0)]
+
+        lock_result["ok"] = 0
+        lock_result["last_error"] = 33  # ERROR_LOCK_VIOLATION
+        try:
+            recorder_module._lock_journal_windows(FakeJournal())
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("ERROR_LOCK_VIOLATION must raise BlockingIOError")

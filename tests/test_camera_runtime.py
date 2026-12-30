@@ -50,7 +50,7 @@ def test_start_tries_next_device_after_first_frame_failure():
     devices_patch = patch.object(camera_manager.glob, "glob", lambda _: ["/dev/video10", "/dev/video2"])
     backend_patch.start()
     devices_patch.start()
-    manager = CameraManager(CameraConfig())
+    manager = CameraManager(CameraConfig(backend="gstreamer"))
     try:
         # Gate is set by a short timer so start cannot observe the second fake
         # device's frame before its first fake device has failed.
@@ -99,7 +99,7 @@ def test_runtime_read_failure_stops_capture_and_reports_error():
 
     backend_patch = patch.object(camera_manager, "GStreamerBackend", Backend)
     backend_patch.start()
-    manager = CameraManager(CameraConfig(device="/dev/video0"))
+    manager = CameraManager(CameraConfig(device="/dev/video0", backend="gstreamer"))
     try:
         manager.start(timeout=0.5)
         assert manager.error is None
@@ -142,7 +142,7 @@ def test_stop_timeout_keeps_ownership_until_capture_thread_exits():
         def release(self):
             released.append(self)
 
-    manager = CameraManager(CameraConfig(device="/dev/video0"))
+    manager = CameraManager(CameraConfig(device="/dev/video0", backend="gstreamer"))
     with patch.object(camera_manager, "GStreamerBackend", Backend):
         try:
             manager.start()
@@ -369,3 +369,257 @@ def test_gst_rejects_unknown_padded_stride():
         assert "stride/offset" in str(exc)
     else:
         raise AssertionError("padded frames must not be interpreted as tightly packed")
+
+
+def test_resolve_backend_routing():
+    from air_hockey.camera import resolve_backend
+
+    assert resolve_backend("auto", is_jetson=True) == "gstreamer"
+    assert resolve_backend("auto", is_jetson=False) == "opencv"
+    for explicit in ("gstreamer", "opencv", "dshow", "msmf"):
+        assert resolve_backend(explicit, is_jetson=True) == explicit
+        assert resolve_backend(explicit, is_jetson=False) == explicit
+    try:
+        resolve_backend("invalid")
+    except ValueError as exc:
+        assert "invalid" in str(exc)
+    else:
+        raise AssertionError("unsupported backend must raise ValueError")
+
+
+def test_device_enumeration_by_backend_and_platform():
+    with patch.object(camera_manager.glob, "glob", lambda _: ["/dev/video10", "/dev/video2"]):
+        assert CameraManager(CameraConfig(backend="gstreamer"))._devices() == ["/dev/video2", "/dev/video10"]
+        assert CameraManager(CameraConfig(device="/dev/video7", backend="gstreamer"))._devices() == ["/dev/video7"]
+    assert CameraManager(CameraConfig(device=0, backend="dshow"))._devices() == [0]
+    assert CameraManager(CameraConfig(device="0", backend="dshow"))._devices() == ["0"]
+    with patch.object(camera_manager.os, "name", "nt"):
+        assert CameraManager(CameraConfig(backend="opencv"))._devices() == [0, 1, 2, 3, 4]
+        assert CameraManager(CameraConfig(device="   ", backend="opencv"))._devices() == [0, 1, 2, 3, 4]
+        assert CameraManager(CameraConfig(backend="dshow"))._devices() == [0, 1, 2, 3, 4]
+
+
+def test_opencv_backend_negotiates_mjpg_order_and_reads_bgr():
+    from air_hockey.camera.opencv_backend import OpenCVCameraBackend
+
+    PROP_FOURCC, PROP_WIDTH, PROP_HEIGHT, PROP_FPS, PROP_BUFFERSIZE = 6, 3, 4, 5, 38
+    CAP_DSHOW, CAP_MSMF = 700, 1400
+    mjpg_code = int.from_bytes(b"MJPG", "little")
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    frame[10, 20] = (1, 2, 3)
+
+    calls = []
+    released = []
+
+    class FakeCapture:
+        def __init__(self, target, api):
+            calls.append(("open", target, api))
+            self.props = {
+                PROP_FOURCC: float(mjpg_code),
+                PROP_WIDTH: 1280.0,
+                PROP_HEIGHT: 720.0,
+                PROP_FPS: 120.0,
+            }
+
+        def isOpened(self):
+            return True
+
+        def set(self, prop, value):
+            calls.append(("set", prop, value))
+            return True
+
+        def get(self, prop):
+            return self.props.get(prop, 0.0)
+
+        def read(self):
+            return True, frame
+
+        def release(self):
+            released.append(True)
+
+    fake_cv2 = SimpleNamespace(
+        CAP_DSHOW=CAP_DSHOW,
+        CAP_MSMF=CAP_MSMF,
+        CAP_V4L2=200,
+        CAP_ANY=0,
+        CAP_PROP_FOURCC=PROP_FOURCC,
+        CAP_PROP_FRAME_WIDTH=PROP_WIDTH,
+        CAP_PROP_FRAME_HEIGHT=PROP_HEIGHT,
+        CAP_PROP_FPS=PROP_FPS,
+        CAP_PROP_BUFFERSIZE=PROP_BUFFERSIZE,
+        VideoWriter_fourcc=lambda *chars: int.from_bytes("".join(chars).encode("ascii"), "little"),
+        VideoCapture=FakeCapture,
+    )
+
+    with patch.dict("sys.modules", {"cv2": fake_cv2}):
+        backend = OpenCVCameraBackend(CameraConfig(backend="dshow", width=1280, height=720, requested_fps=200.0))
+        backend.open("0")
+        assert calls == [
+            ("open", 0, CAP_DSHOW),
+            ("set", PROP_FOURCC, mjpg_code),
+            ("set", PROP_WIDTH, 1280),
+            ("set", PROP_HEIGHT, 720),
+            ("set", PROP_FPS, 200.0),
+            ("set", PROP_BUFFERSIZE, 1),
+        ]
+        assert backend.info.backend == "OpenCV-DSHOW"
+        assert backend.info.source_format == "MJPG"
+        assert backend.info.output_format == "BGR"
+        assert (backend.info.width, backend.info.height, backend.info.negotiated_fps) == (1280, 720, 120.0)
+        ok, image = backend.read()
+        assert ok and image is frame
+        assert backend.last_read_ms >= 0.0
+        assert backend.last_convert_ms == 0.0
+        assert backend.last_pts_ns is None
+        backend.release()
+        assert released == [True]
+        assert backend._cap is None
+
+        calls.clear()
+        msmf_backend = OpenCVCameraBackend(CameraConfig(backend="msmf"))
+        msmf_backend.open("1")
+        assert calls[0] == ("open", 1, CAP_MSMF)
+        assert msmf_backend.info.backend == "OpenCV-MSMF"
+        msmf_backend.release()
+
+
+def test_opencv_backend_rejects_invalid_frame_shape():
+    from air_hockey.camera.opencv_backend import OpenCVCameraBackend
+
+    class FakeCapture:
+        def __init__(self, target, api):
+            pass
+
+        def isOpened(self):
+            return True
+
+        def set(self, prop, value):
+            return True
+
+        def get(self, prop):
+            return 0.0
+
+        def read(self):
+            return True, np.zeros((10, 10, 4), dtype=np.uint8)
+
+        def release(self):
+            pass
+
+    fake_cv2 = SimpleNamespace(
+        CAP_DSHOW=700,
+        CAP_MSMF=1400,
+        CAP_V4L2=200,
+        CAP_ANY=0,
+        CAP_PROP_FOURCC=6,
+        CAP_PROP_FRAME_WIDTH=3,
+        CAP_PROP_FRAME_HEIGHT=4,
+        CAP_PROP_FPS=5,
+        CAP_PROP_BUFFERSIZE=38,
+        VideoWriter_fourcc=lambda *chars: 1,
+        VideoCapture=FakeCapture,
+    )
+    with patch.dict("sys.modules", {"cv2": fake_cv2}):
+        backend = OpenCVCameraBackend(CameraConfig(backend="dshow"))
+        backend.open(0)
+        try:
+            backend.read()
+        except RuntimeError as exc:
+            assert "无效 BGR 帧" in str(exc)
+        else:
+            raise AssertionError("non-3-channel frame must raise RuntimeError")
+        finally:
+            backend.release()
+
+
+def test_opencv_backend_sanitizes_fps_updates_dims_and_reports_disconnect():
+    from air_hockey.camera.opencv_backend import OpenCVCameraBackend
+
+    state = {"opened": True, "ok": True, "frame": np.zeros((480, 640, 3), dtype=np.uint8), "fps": -1.0}
+
+    class FakeCapture:
+        def __init__(self, target, api):
+            pass
+
+        def isOpened(self):
+            return state["opened"]
+
+        def set(self, prop, value):
+            return True
+
+        def get(self, prop):
+            return {3: 1280.0, 4: 720.0, 5: state["fps"], 6: 0.0}.get(prop, 0.0)
+
+        def read(self):
+            return state["ok"], state["frame"]
+
+        def release(self):
+            state["opened"] = False
+
+    fake_cv2 = SimpleNamespace(
+        CAP_DSHOW=700,
+        CAP_MSMF=1400,
+        CAP_V4L2=200,
+        CAP_ANY=0,
+        CAP_PROP_FOURCC=6,
+        CAP_PROP_FRAME_WIDTH=3,
+        CAP_PROP_FRAME_HEIGHT=4,
+        CAP_PROP_FPS=5,
+        CAP_PROP_BUFFERSIZE=38,
+        VideoWriter_fourcc=lambda *chars: 1,
+        VideoCapture=FakeCapture,
+    )
+    with patch.dict("sys.modules", {"cv2": fake_cv2}):
+        for bad_fps in (-1.0, float("nan"), float("inf")):
+            state.update(opened=True, ok=True, fps=bad_fps)
+            backend = OpenCVCameraBackend(CameraConfig(backend="dshow"))
+            backend.open(0)
+            assert backend.info.negotiated_fps == 0.0
+            ok, image = backend.read()
+            assert ok and image.shape == (480, 640, 3)
+            assert (backend.info.width, backend.info.height) == (640, 480)
+            state["ok"] = False
+            state["opened"] = False
+            try:
+                backend.read()
+            except RuntimeError as exc:
+                assert "已断开" in str(exc)
+            else:
+                raise AssertionError("disconnected OpenCV capture must raise immediately")
+            backend.release()
+
+
+def test_manager_auto_routes_to_opencv_and_tries_next_index():
+    attempts = []
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+
+    class FakeOpenCVBackend:
+        def __init__(self, config):
+            self.info = None
+            self.last_read_ms = 2.0
+            self.last_convert_ms = 0.0
+            self.last_pts_ns = None
+
+        def open(self, device):
+            attempts.append(device)
+            if device == 0:
+                raise RuntimeError("no camera at index 0")
+            self.device = device
+
+        def read(self):
+            self.info = SimpleNamespace(device=str(self.device), backend="OpenCV-DSHOW", width=320, height=240)
+            return True, frame
+
+        def release(self):
+            pass
+
+    manager = CameraManager(CameraConfig(backend="auto"))
+    with patch.object(camera_manager, "resolve_backend", return_value="opencv"), \
+            patch.object(camera_manager.os, "name", "nt"), \
+            patch.object(camera_manager, "OpenCVCameraBackend", FakeOpenCVBackend):
+        try:
+            manager.start(timeout=0.5)
+            assert attempts == [0, 1]
+            assert manager.info.device == "1"
+            assert manager.info.backend == "OpenCV-DSHOW"
+        finally:
+            manager.stop()

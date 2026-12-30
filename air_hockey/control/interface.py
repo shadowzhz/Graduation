@@ -111,13 +111,38 @@ class PLCInterface:
         try:
             library = getattr(self._client, "_lib", None) or getattr(self._client, "_library", None)
             if library is None:
-                request = bytearray(self._client.protocol.build_write_request(
+                proto = getattr(self._client, "protocol", None)
+                build_req = getattr(proto, "build_write_request", None)
+                send_recv = getattr(self._client, "_send_receive", None)
+                check_resp = getattr(proto, "check_write_response", None)
+                if not (callable(build_req) and callable(send_recv) and callable(check_resp)):
+                    raise RuntimeError(
+                        "当前 python-snap7 纯 Python 协议内部接口不兼容（缺少 "
+                        "protocol.build_write_request / _send_receive / check_write_response）；"
+                        "请按 requirements.txt 安装经验证的 python-snap7 版本"
+                    )
+                request = bytearray(build_req(
                     protocol.Areas.DB, db, offset * 8 + bit, protocol.WordLen.Bit, bytes([bool(value)])))
                 # ponytail: 3.0 错把 1 位编码成 8 位；升级协议接口时重验封包与应答。
+                if len(request) < 8:
+                    raise RuntimeError(
+                        f"python-snap7 写位请求封包长度异常 ({len(request)} bytes)；请核对 python-snap7 版本"
+                    )
                 data_start = 10 + struct.unpack_from(">H", request, 6)[0]
+                if data_start + 4 > len(request):
+                    raise RuntimeError(
+                        f"python-snap7 写位请求封包结构不兼容 (len={len(request)}, data_start={data_start})；"
+                        "请核对 python-snap7 版本"
+                    )
+                if request[0] != 0x32 or request[data_start + 1] != 0x03:
+                    raise RuntimeError(
+                        f"python-snap7 写位请求协议头不兼容 "
+                        f"(head=0x{request[0]:02x}, transport_size=0x{request[data_start + 1]:02x})；"
+                        "请核对 python-snap7 版本"
+                    )
                 struct.pack_into(">H", request, data_start + 2, 1)
-                response = self._client._send_receive(request)
-                self._client.protocol.check_write_response(response)
+                response = send_recv(request)
+                check_resp(response)
             else:
                 pointer = getattr(self._client, "_s7_client", None) or getattr(self._client, "_pointer", None)
                 if pointer is None:
